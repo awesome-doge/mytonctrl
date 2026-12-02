@@ -2728,12 +2728,15 @@ class MyTonCore:
 		"""If the pool has not changed its round in this validator set and can, send the message that changes it.
 
 		Read from storage every loop. The pool keeps the hash of the validator set of its last change of
-		round: while that is still what it was when the previous validator set ended, the pool has not
-		changed its round in this one. It can when the round to finalise has no borrower out; with a
-		borrower out the change waits for the repayment, which makes it in the same transaction.
-		At most LST_POOL_TOUCH_ATTEMPTS touches per validator set, counted before sending, so a send that
-		times out after it was accepted cannot repeat without end. The value of a touch stays in the pool.
-		Never raises.
+		round. `base` is that hash at the node's first look in the current validator set: while the pool
+		still shows it, the round has not changed since. The round can change when the round to finalise
+		has no borrower out; with a borrower out the change waits for the repayment, which makes it in
+		the same transaction. Whatever the node cannot know (first run, a restart, a setting turned on, a
+		round changed just before its first look) is decided towards sending: the cost is a touch that
+		changes nothing, never a set without one.
+		At most LST_POOL_TOUCH_ATTEMPTS messages per validator set, counted just before the message is
+		broadcast: nothing before that can cost money, so nothing before that uses an attempt.
+		The value of a touch stays in the pool. Never raises.
 		"""
 		try:
 			if not self.lst_setting_on("lst_pool_touch"):
@@ -2742,35 +2745,34 @@ class MyTonCore:
 			pool = self.get_liquid_pool_storage()
 			seen = str(pool["saved_validator_set_hash"])   # as text: a 256-bit number in a JSON file
 			state = self.local.db.get("lst_pool_touch_state")
-			if (not isinstance(state, dict) or not isinstance(state.get("set"), int) or not isinstance(state.get("attempts"), int)
-					or not isinstance(state.get("base"), str) or not isinstance(state.get("last"), str)):
-				state = {"set": set_start, "base": seen, "last": seen, "attempts": 0}   # first run: the pool as it is now
-			if state["set"] != set_start:
-				state = {"set": set_start, "base": state["last"], "last": seen, "attempts": 0}
-			state = {"set": state["set"], "base": state["base"], "last": seen, "attempts": state["attempts"]}
-			if seen != state["base"]:
-				pass   # the round changed in this validator set (or since the node last looked): nothing to do
-			elif pool["halted"]:
-				self.local.add_log("TouchLiquidPoolAfterSetChange: the pool is halted; nothing sent, looking again next time", "warning")
-			elif pool["prev_active"] > 0:
-				pass   # the repayment changes the round
-			elif state["attempts"] >= self.LST_POOL_TOUCH_ATTEMPTS:
-				if state["attempts"] == self.LST_POOL_TOUCH_ATTEMPTS:
-					self.local.add_log(f"TouchLiquidPoolAfterSetChange: {state['attempts']} touches sent in the validator set of {set_start} and the pool's round has not changed; no more are sent", "error")
-					state["attempts"] += 1   # said once
-			else:
-				state["attempts"] += 1
+			if (not isinstance(state, dict) or state.get("set") != set_start
+					or not isinstance(state.get("base"), str) or not isinstance(state.get("attempts"), int)):
+				state = {"set": set_start, "base": seen, "attempts": 0}   # the first look in this validator set
 				self.local.db["lst_pool_touch_state"] = state
 				self.local.save()
-				wallet = self.GetValidatorWallet()
-				body_path = self.tempDir + self.nodeName + wallet.name + "_pool_touch.boc"
-				with get_package_resource_path('mytoncore', 'contracts/liquid-staking/pool-touch.fif') as fift_script:
-					self.fift.run([str(fift_script), body_path])
-				signed = self.SignBocWithWallet(wallet, body_path, self.GetLiquidPoolAddr(), self.LST_POOL_TOUCH_GRAM)
-				self.SendFile(signed, wallet)
-				self.local.add_log(f"TouchLiquidPoolAfterSetChange: touch {state['attempts']} sent in the validator set of {set_start} (pool round {pool['cur_round']})", "info")
-			self.local.db["lst_pool_touch_state"] = state
+			if seen != state["base"]:
+				return   # the round changed in this validator set
+			if pool["halted"]:
+				self.local.add_log("TouchLiquidPoolAfterSetChange: the pool is halted; nothing sent, looking again next time", "warning")
+				return
+			if pool["prev_active"] > 0:
+				return   # the repayment changes the round
+			if state["attempts"] >= self.LST_POOL_TOUCH_ATTEMPTS:
+				if state["attempts"] == self.LST_POOL_TOUCH_ATTEMPTS:
+					self.local.add_log(f"TouchLiquidPoolAfterSetChange: {state['attempts']} touches sent in the validator set of {set_start} and the pool's round has not changed; no more are sent", "error")
+					self.local.db["lst_pool_touch_state"] = {**state, "attempts": state["attempts"] + 1}   # said once
+					self.local.save()
+				return
+			wallet = self.GetValidatorWallet()
+			body_path = self.tempDir + self.nodeName + wallet.name + "_pool_touch.boc"
+			with get_package_resource_path('mytoncore', 'contracts/liquid-staking/pool-touch.fif') as fift_script:
+				self.fift.run([str(fift_script), body_path])
+			signed = self.SignBocWithWallet(wallet, body_path, self.GetLiquidPoolAddr(), self.LST_POOL_TOUCH_GRAM)
+			attempt = state["attempts"] + 1
+			self.local.db["lst_pool_touch_state"] = {**state, "attempts": attempt}
 			self.local.save()
+			self.SendFile(signed, wallet)
+			self.local.add_log(f"TouchLiquidPoolAfterSetChange: touch {attempt} sent in the validator set of {set_start} (pool round {pool['cur_round']})", "info")
 		except Exception as e:
 			self.local.add_log(f"TouchLiquidPoolAfterSetChange error: {e}", "error")
 

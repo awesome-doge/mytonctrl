@@ -81,8 +81,15 @@ def parse_pool_full_data_raw(text: str) -> dict[str, int | bool]:
     if len(stack) != 34:
         raise ValueError(f"get_pool_full_data_raw: {len(stack)} entries, expected 34")
     prev, cur = _pool_round(stack[8], "previous round"), _pool_round(stack[9], "current round")
-    for i in (4, 5, 6, 10, 11, 12, 13, 15, 19, 23):   # the other plain numbers of the layout: they must be there
+    for i in (4, 5, 6, 10, 11, 12, 13, 15, 19, 23, 25, 32, 33):   # the other plain numbers of the layout: they must be there
         _pool_int(stack[i], f"entry {i}")
+    for i, kind in ((16, "CS{"), (22, "CS{"), (24, "CS{"), (26, "CS{"), (27, "CS{"), (28, "CS{"), (29, "C{"), (30, "C{"), (31, "C{")):
+        if not stack[i].startswith(kind):   # addresses are slices, codes are cells
+            raise ValueError(f"get_pool_full_data_raw: entry {i} is not a {kind}..}} value")
+    if cur[0] != prev[0] + 1:
+        raise ValueError(f"get_pool_full_data_raw: rounds {prev[0]} and {cur[0]} are not consecutive")
+    if not 0 < _pool_int(stack[3], "interest_rate") < 16777216 or not 0 <= _pool_int(stack[14], "disbalance_tolerance") <= 255:
+        raise ValueError("get_pool_full_data_raw: interest rate or disbalance tolerance out of range")
     return {
         "state": _pool_int(stack[0], "state"), "halted": _pool_int(stack[1], "halted") != 0,
         "total_balance": _pool_int(stack[2], "total_balance"), "interest_rate": _pool_int(stack[3], "interest_rate"),

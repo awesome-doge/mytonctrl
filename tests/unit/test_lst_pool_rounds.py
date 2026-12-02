@@ -77,10 +77,21 @@ def _result(text):
     "result: [ 1 2 3 ]\n" + RAW,                                      # two result lines
     RAW.replace(" 10405 ", " C{0A83} "),                              # a cell where the interest rate is
     RAW.replace("255 0 CS{", "() 0 CS{"),                             # nothing where the disbalance tolerance is
+    RAW.replace("[() 755 0 0 0 0 0]", "[() 756 0 0 0 0 0]"),          # rounds that are not consecutive
+    RAW.replace(" 10405 ", " 0 "),                                    # an interest rate that cannot be one
+    RAW.replace(" 10405 ", " 16777216 "),
+    RAW.replace("2684355 0 255 0 CS{", "2684355 0 256 0 CS{"),        # a disbalance tolerance over 255
+    RAW.replace(" 2039028570003729 10405 ", " 10405 2039028570003729 "),   # total and interest rate swapped
+    __import__("re").sub(r" 0 CS\{Cell\{0053[^}]*\} bits: 0\.\.267; refs: 0\.\.0\} ", " 0 12345 ", RAW, count=1),   # a number where the jetton minter is
 ])
 def test_anything_else_raises_instead_of_being_read_as_numbers(text):
     with pytest.raises(Exception):
         parse_pool_full_data_raw(text)
+
+
+@pytest.mark.parametrize("text", [RAW.rstrip("\n") + "\r\n", RAW.rstrip("\n") + "   \t\n", RAW.replace("\n", "\r\n"), "junk\n" + RAW + "more\n", QUEUED.replace("\n", "\r\n")])
+def test_line_endings_and_other_lines_around_the_result_do_not_matter(text):
+    assert parse_pool_full_data_raw(text)["disbalance_tolerance"] == 255
 
 
 def test_the_node_reads_the_storage_getter_of_the_configured_pool(ton: MyTonCore, monkeypatch):
@@ -161,45 +172,50 @@ def test_off_by_default_nothing_is_read_or_sent(ton: MyTonCore, monkeypatch):
     assert (calls, signed, sent, logs, saves) == ([], [], [], [], []) and "lst_pool_touch_state" not in ton.local.db
 
 
-def test_a_set_change_with_no_change_of_round_gets_one_touch_and_the_count_is_saved_before_sending(ton: MyTonCore, monkeypatch):
+def test_a_set_change_with_no_change_of_round_gets_one_touch_counted_only_when_it_is_broadcast(ton: MyTonCore, monkeypatch):
     _on(ton)
     assert _loop(ton, monkeypatch, _pool(H1, prev_active=1), SET1)[2] == []          # the loan's set: a borrower is out
     calls, signed, sent, _, saves = _loop(ton, monkeypatch, _pool(H1), SET2)          # next set, the pool as it was: touch
     assert len(calls) == 1 and calls[0][0].endswith("contracts/liquid-staking/pool-touch.fif") and calls[0][1].endswith("wallet_001_pool_touch.boc")
     assert signed == [(calls[0][1], POOL, 0.3)] and sent == [calls[0][1] + ".signed"]
-    assert saves[0]["attempts"] == 1 and saves[0]["set"] == SET2, "counted and saved before the message leaves"
+    assert [x["attempts"] for x in saves] == [0, 1], "the first look is recorded, then the attempt, both before the message leaves"
     assert _loop(ton, monkeypatch, _pool(H2, prev_active=1), SET2)[2] == []          # the round changed: nothing more
     assert _loop(ton, monkeypatch, _pool(H2, prev_active=0), SET2)[2] == []          # even with no borrower out
-    assert ton.local.db["lst_pool_touch_state"] == {"set": SET2, "base": str(H1), "last": str(H2), "attempts": 1}
+    assert ton.local.db["lst_pool_touch_state"] == {"set": SET2, "base": str(H1), "attempts": 1}
 
 
-def test_somebody_else_changed_the_round_first_nothing_is_sent(ton: MyTonCore, monkeypatch):
+def test_somebody_else_changed_the_round_before_the_node_looked_nothing_is_sent(ton: MyTonCore, monkeypatch):
+    """A deposit rotated it: the loan's round is now the one to finalise, with its borrower out."""
     _on(ton)
     _loop(ton, monkeypatch, _pool(H1, prev_active=1), SET1)
-    assert _loop(ton, monkeypatch, _pool(H2, prev_active=1), SET2)[2] == []          # a deposit rotated it before the node looked
-    assert _loop(ton, monkeypatch, _pool(H2, prev_active=0), SET2)[2] == []
+    assert _loop(ton, monkeypatch, _pool(H2, prev_active=1), SET2)[2] == []
+    assert _loop(ton, monkeypatch, _pool(H2, prev_active=1), SET2)[2] == []
 
 
 def test_a_borrower_out_at_the_start_of_the_set_is_looked_at_again_later(ton: MyTonCore, monkeypatch):
-    """The round to finalise still has its borrower: nothing to send. The repayment changes the round itself; if it
-    could not, and the borrower is gone with the round unchanged, the touch is sent then — the set is not 'done'."""
+    """Nothing to send while the borrower is out. The repayment changes the round itself (the hash moves: nothing sent
+    afterwards either); if the borrower is gone and the round did not change, the touch goes then."""
     _on(ton)
-    _loop(ton, monkeypatch, _pool(H1, prev_active=1), SET1)
+    assert _loop(ton, monkeypatch, _pool(H1, prev_active=1), SET2)[2] == []
+    assert _loop(ton, monkeypatch, _pool(H2, prev_active=0), SET2)[2] == []          # repaid, rotated in the same transaction
+    _on(ton)
     assert _loop(ton, monkeypatch, _pool(H1, prev_active=1), SET2)[2] == []
     assert len(_loop(ton, monkeypatch, _pool(H1, prev_active=0), SET2)[2]) == 1
 
 
 def test_a_halted_pool_gets_nothing_and_is_looked_at_again(ton: MyTonCore, monkeypatch):
     _on(ton)
-    _loop(ton, monkeypatch, _pool(H1, prev_active=1), SET1)
     _, _, sent, logs, _ = _loop(ton, monkeypatch, _pool(H1, halted=True), SET2)
     assert sent == [] and any(level == "warning" and "halted" in text for level, text in logs)
     assert len(_loop(ton, monkeypatch, _pool(H1), SET2)[2]) == 1, "unhalted later in the same set: the touch still goes"
 
 
-def test_never_more_than_two_touches_in_a_set_even_when_every_send_times_out(ton: MyTonCore, monkeypatch):
+def _many(ton, monkeypatch, storage, set_start, times=100, **kw):
+    return sum(len(_loop(ton, monkeypatch, storage, set_start, **kw)[2]) for _ in range(times))
+
+
+def test_never_more_than_two_messages_in_a_set_even_when_every_send_times_out(ton: MyTonCore, monkeypatch):
     _on(ton)
-    _loop(ton, monkeypatch, _pool(H1, prev_active=1), SET1)
     tried = []
 
     def times_out(path, wallet=None, **kw):
@@ -210,7 +226,28 @@ def test_never_more_than_two_touches_in_a_set_even_when_every_send_times_out(ton
         logs = _loop(ton, monkeypatch, _pool(H1), SET2, send=times_out)[3]
         errors += [text for level, text in logs if level == "error" and "no more are sent" in text]
     assert len(tried) == MyTonCore.LST_POOL_TOUCH_ATTEMPTS == 2 and len(errors) == 1
-    assert len(_loop(ton, monkeypatch, _pool(H1), SET3)[2]) == 1, "the next set starts a new count"
+    assert _many(ton, monkeypatch, _pool(H1), SET2) == 0
+    assert _many(ton, monkeypatch, _pool(H1), SET3) == 2, "the next set starts a new count; an unchanged pool gets two and no more"
+
+
+def test_failures_before_the_broadcast_do_not_use_up_the_attempts(ton: MyTonCore, monkeypatch):
+    """Signing reads the wallet through lite-client three times; a slow node right after a set change must not cost the touch."""
+    _on(ton)
+
+    def boom(*a, **kw):
+        raise Exception("liteclient error: timeout")
+    for _ in range(5):
+        monkeypatch.setattr(ton, "get_config_34", lambda *a, **kw: _Set(SET2))
+        monkeypatch.setattr(ton, "get_liquid_pool_storage", lambda: _pool(H1))
+        monkeypatch.setattr(ton, "GetLiquidPoolAddr", lambda: POOL)
+        monkeypatch.setattr(ton, "GetValidatorWallet", lambda: _Wallet())
+        monkeypatch.setattr(ton.fift, "run", lambda args, **kw: None)
+        monkeypatch.setattr(ton, "SignBocWithWallet", boom)
+        monkeypatch.setattr(ton.local, "add_log", lambda *a, **kw: None)
+        monkeypatch.setattr(ton.local, "save", lambda *a, **kw: None)
+        ton.TouchLiquidPoolAfterSetChange()
+    assert ton.local.db["lst_pool_touch_state"]["attempts"] == 0
+    assert _many(ton, monkeypatch, _pool(H1), SET2) == 2
 
 
 def test_a_failed_read_never_raises_changes_nothing_and_is_tried_again(ton: MyTonCore, monkeypatch):
@@ -222,15 +259,38 @@ def test_a_failed_read_never_raises_changes_nothing_and_is_tried_again(ton: MyTo
     assert len(_loop(ton, monkeypatch, _pool(H1), SET2)[2]) == 1
 
 
-def test_the_first_run_ever_takes_the_pool_as_it_is_and_a_node_that_was_down_still_knows(ton: MyTonCore, monkeypatch):
-    _on(ton)
-    assert len(_loop(ton, monkeypatch, _pool(H1), SET1)[2]) == 1          # nothing known: one touch at most (it changes nothing if the round already changed)
-    _on(ton)
+def test_what_the_node_cannot_know_is_decided_towards_sending(ton: MyTonCore, monkeypatch):
+    """Each of these once went a whole validator set without a touch while the round could change."""
+    _on(ton)                                                                  # the first run ever
+    assert _many(ton, monkeypatch, _pool(H1), SET1) == 2
+    _on(ton)                                                                  # down across a repayment's rotation and a set change
     _loop(ton, monkeypatch, _pool(H1, prev_active=1), SET1)
-    assert len(_loop(ton, monkeypatch, _pool(H1), SET3)[2]) == 1          # the node missed SET2 entirely: the pool still shows the old hash
-    ton.local.db["lst_pool_touch_state"] = {"set": "x", "base": 1}        # a damaged record is replaced, not trusted
+    assert _many(ton, monkeypatch, _pool(H2), SET2) >= 1
+    _on(ton)                                                                  # the round changed between the last loop of a set and its end
+    _loop(ton, monkeypatch, _pool(H1, prev_active=1), SET1)
+    assert _many(ton, monkeypatch, _pool(H2, prev_active=0), SET2) >= 1
+    _on(ton)                                                                  # the setting off for days, then on
+    _loop(ton, monkeypatch, _pool(H1, prev_active=1), SET1)
+    ton.local.db["lst_pool_touch"] = False
+    assert _many(ton, monkeypatch, _pool(H2), SET2, times=3) == 0
+    ton.local.db["lst_pool_touch"] = True
+    assert _many(ton, monkeypatch, _pool(H2 + 5), SET3) >= 1
+    _on(ton)                                                                  # the node missed a set entirely
+    _loop(ton, monkeypatch, _pool(H1, prev_active=1), SET1)
+    assert _many(ton, monkeypatch, _pool(H1), SET3) == 2
+    ton.local.db["lst_pool_touch_state"] = {"set": "x", "base": 1}            # a damaged record is replaced, not trusted
     _loop(ton, monkeypatch, _pool(H2, prev_active=1), SET3)
-    assert ton.local.db["lst_pool_touch_state"] == {"set": SET3, "base": str(H2), "last": str(H2), "attempts": 0}
+    assert ton.local.db["lst_pool_touch_state"] == {"set": SET3, "base": str(H2), "attempts": 0}
+
+
+def test_two_controllers_taking_turns_never_get_a_touch(ton: MyTonCore, monkeypatch):
+    """The other pool: the round to finalise always has a borrower out at a set change; the repayments change the rounds."""
+    _on(ton)
+    h = H1
+    for set_start in (SET1, SET2, SET3):
+        assert _many(ton, monkeypatch, _pool(h, prev_active=1), set_start, times=5) == 0
+        h += 1
+        assert _many(ton, monkeypatch, _pool(h, prev_active=1), set_start, times=5) == 0
 
 
 def test_the_touch_body_script_is_packaged_and_is_the_pool_touch():
