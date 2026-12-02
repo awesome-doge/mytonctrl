@@ -2745,6 +2745,11 @@ class MyTonCore:
 			pool = self.get_liquid_pool_storage()
 			seen = str(pool["saved_validator_set_hash"])   # as text: a 256-bit number in a JSON file
 			state = self.local.db.get("lst_pool_touch_state")
+			if isinstance(state, dict) and isinstance(state.get("set"), int) and state["set"] > set_start:
+				# an older validator set than the one already seen: an answer from a server that is behind
+				# (lite-client falls back to public servers when the node is out of sync). Not a new set.
+				self.local.add_log(f"TouchLiquidPoolAfterSetChange: config 34 says {set_start}, already saw {state['set']}; nothing done", "warning")
+				return
 			if (not isinstance(state, dict) or state.get("set") != set_start
 					or not isinstance(state.get("base"), str) or not isinstance(state.get("attempts"), int)):
 				state = {"set": set_start, "base": seen, "attempts": 0}   # the first look in this validator set
@@ -2770,7 +2775,10 @@ class MyTonCore:
 			signed = self.SignBocWithWallet(wallet, body_path, self.GetLiquidPoolAddr(), self.LST_POOL_TOUCH_GRAM)
 			attempt = state["attempts"] + 1
 			self.local.db["lst_pool_touch_state"] = {**state, "attempts": attempt}
-			self.local.save()
+			try:
+				self.local.save()
+			except Exception as e:   # the count in memory still bounds the sends; a full disk must not cost the touch
+				self.local.add_log(f"TouchLiquidPoolAfterSetChange: could not save the count ({e}); sending anyway", "warning")
 			self.SendFile(signed, wallet)
 			self.local.add_log(f"TouchLiquidPoolAfterSetChange: touch {attempt} sent in the validator set of {set_start} (pool round {pool['cur_round']})", "info")
 		except Exception as e:

@@ -88,7 +88,7 @@ def parse_pool_full_data_raw(text: str) -> dict[str, int | bool]:
             raise ValueError(f"get_pool_full_data_raw: entry {i} is not a {kind}..}} value")
     if cur[0] != prev[0] + 1:
         raise ValueError(f"get_pool_full_data_raw: rounds {prev[0]} and {cur[0]} are not consecutive")
-    if not 0 < _pool_int(stack[3], "interest_rate") < 16777216 or not 0 <= _pool_int(stack[14], "disbalance_tolerance") <= 255:
+    if not 0 <= _pool_int(stack[3], "interest_rate") < 16777216 or not 0 <= _pool_int(stack[14], "disbalance_tolerance") <= 255:
         raise ValueError("get_pool_full_data_raw: interest rate or disbalance tolerance out of range")
     return {
         "state": _pool_int(stack[0], "state"), "halted": _pool_int(stack[1], "halted") != 0,

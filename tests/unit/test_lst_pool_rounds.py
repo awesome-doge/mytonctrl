@@ -78,7 +78,7 @@ def _result(text):
     RAW.replace(" 10405 ", " C{0A83} "),                              # a cell where the interest rate is
     RAW.replace("255 0 CS{", "() 0 CS{"),                             # nothing where the disbalance tolerance is
     RAW.replace("[() 755 0 0 0 0 0]", "[() 756 0 0 0 0 0]"),          # rounds that are not consecutive
-    RAW.replace(" 10405 ", " 0 "),                                    # an interest rate that cannot be one
+    RAW.replace(" 10405 ", " -1 "),                                   # an interest rate that cannot be one
     RAW.replace(" 10405 ", " 16777216 "),
     RAW.replace("2684355 0 255 0 CS{", "2684355 0 256 0 CS{"),        # a disbalance tolerance over 255
     RAW.replace(" 2039028570003729 10405 ", " 10405 2039028570003729 "),   # total and interest rate swapped
@@ -281,6 +281,42 @@ def test_what_the_node_cannot_know_is_decided_towards_sending(ton: MyTonCore, mo
     ton.local.db["lst_pool_touch_state"] = {"set": "x", "base": 1}            # a damaged record is replaced, not trusted
     _loop(ton, monkeypatch, _pool(H2, prev_active=1), SET3)
     assert ton.local.db["lst_pool_touch_state"] == {"set": SET3, "base": str(H2), "attempts": 0}
+
+
+def test_an_interest_rate_of_zero_is_a_legitimate_pool(ton: MyTonCore):
+    assert parse_pool_full_data_raw(RAW.replace(" 10405 ", " 0 "))["interest_rate"] == 0
+
+
+def test_a_validator_set_older_than_the_one_already_seen_changes_nothing(ton: MyTonCore, monkeypatch):
+    """lite-client falls back to public servers when the node is out of sync; one that is behind answers with the old set.
+    Alternating answers must not start a new count each time."""
+    _on(ton)
+    assert _many(ton, monkeypatch, _pool(H1), SET2) == 2
+    sent = 0
+    for i in range(20):
+        sent += len(_loop(ton, monkeypatch, _pool(H1), SET1 if i % 2 == 0 else SET2)[2])
+    assert sent == 0 and ton.local.db["lst_pool_touch_state"]["set"] == SET2
+    assert _many(ton, monkeypatch, _pool(H1), SET3) == 2
+
+
+def test_a_count_that_cannot_be_saved_does_not_cost_the_touch_and_still_bounds_it(ton: MyTonCore, monkeypatch):
+    _on(ton)
+    sent = []
+    for _ in range(10):
+        monkeypatch.setattr(ton, "get_config_34", lambda *a, **kw: _Set(SET2))
+        monkeypatch.setattr(ton, "get_liquid_pool_storage", lambda: _pool(H1))
+        monkeypatch.setattr(ton, "GetLiquidPoolAddr", lambda: POOL)
+        monkeypatch.setattr(ton, "GetValidatorWallet", lambda: _Wallet())
+        monkeypatch.setattr(ton.fift, "run", lambda args, **kw: None)
+        monkeypatch.setattr(ton, "SignBocWithWallet", lambda *a, **kw: "signed")
+        monkeypatch.setattr(ton, "SendFile", lambda path, wallet=None, **kw: sent.append(path))
+        monkeypatch.setattr(ton.local, "add_log", lambda *a, **kw: None)
+
+        def full(*a, **kw):
+            raise OSError("No space left on device")
+        monkeypatch.setattr(ton.local, "save", full)
+        ton.TouchLiquidPoolAfterSetChange()
+    assert len(sent) == 2
 
 
 def test_two_controllers_taking_turns_never_get_a_touch(ton: MyTonCore, monkeypatch):
