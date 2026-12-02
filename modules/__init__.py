@@ -49,6 +49,8 @@ SETTINGS = {
     'min_loan': Setting('liquid-staking', 41000, 'Min loan amount'),
     'max_loan': Setting('liquid-staking', 43000, 'Max loan amount'),
     'max_interest_percent': Setting('liquid-staking', 1.5, 'Max interest percent'),
+    'lst_pool_touch': Setting('liquid-staking', False, 'After each validator-set change send one touch to the liquid pool when its round can change (keeps a queued withdrawal from sticking the pool). true/false'),
+    'lst_exact_loan': Setting('liquid-staking', False, 'Request exactly what the liquid pool offers (less a cushion when a withdrawal is queued), so the pool can always pay its next rotation. true/false'),
     'accept_profit_share': Setting('liquid-staking', False, 'Send acceptable_profit_share in loan requests (LSP v2 controllers with a profit share). true/false'),
     'duplicateSendfile': Setting(None, True, 'Duplicate external to public Liteservers'),
     'sendTelemetry': Setting(None, True, 'Send node telemetry'),

@@ -51,9 +51,16 @@ class ValidatorModule(MtcModule):
             self.ton.PoolsUpdateValidatorSet()
         if use_liquid_staking:
             self.ton.ControllersUpdateValidatorSet()
-        self.ton.RecoverStake()
-        if self.ton.using_validator():
-            self.ton.ElectionEntry()
+        try:
+            self.ton.RecoverStake()
+            if self.ton.using_validator():
+                self.ton.ElectionEntry()
+        finally:
+            # fork (LSP v2): last, after everything the elections need, and never in their way —
+            # ElectionEntry often raises (a controller that cannot borrow this round), so this
+            # runs whatever happened above, and nothing it does can raise.
+            if use_liquid_staking:
+                self.ton.TouchLiquidPoolAfterSetChange()
 
     def vote_election_entry(self) -> None:
         self.run_elections()

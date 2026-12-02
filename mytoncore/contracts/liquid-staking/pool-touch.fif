@@ -1,0 +1,16 @@
+#!/usr/bin/fift -s
+"TonUtil.fif" include
+
+// fork (LSP v2): body of pool::touch (0x4bc7c2df), the pool's permissionless "look at the validator set" message.
+// The pool changes its lending round at the first message after a validator-set change; with none for a whole
+// set after a loan, the repayment no longer changes the round and a queued withdrawal can stick the pool.
+{ ."usage: " @' $0 type ." [<savefile>]" cr
+  ."Creates the body of a touch message to the liquid staking pool" cr 1 halt
+} : usage
+$# 1 > ' usage if
+
+1 :$1..n
+$1 "pool_touch.boc" replace-if-null =: file-base
+
+<b 0x4bc7c2df 32 u, now 64 u, b> 2 boc+>B
+file-base B>file

@@ -686,6 +686,13 @@ class GeneralModule(MtcModule):
                     f"{{red}} Error: mode {setting.mode} is disabled.{{endc}} Use flag --force to set it anyway"
                 )
                 return
+        if name in ("lst_pool_touch", "lst_exact_loan"):
+            # fork (LSP v2): the same rule as accept_profit_share below — only true / false is stored.
+            normalized = value.strip().lower()
+            if normalized not in ("true", "false"):
+                color_print(f"{{red}} Error: {name} must be true or false{{endc}}")
+                return
+            value = normalized
         if name == "accept_profit_share":
             # fork (LSP v2): a string such as "True" or "on" would be stored as text, shown as
             # True in the settings table, and read as off — refuse anything but true / false,

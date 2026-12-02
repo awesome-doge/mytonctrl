@@ -34,6 +34,7 @@ from mytoncore.utils import (
 from mytoncore.output import (
 	get_cell_body,
 	lc_result_to_list,
+	parse_pool_full_data_raw,
 	tlb_to_json,
 	get_var_from_text,
 	get_var_from_dict,
@@ -2691,6 +2692,91 @@ class MyTonCore:
 			self.local.add_log(f"accept_profit_share has an unexpected value {value!r}; sending the legacy loan request", "warning")
 		return False
 
+	# ---- fork (LSP v2): the pool's rounds and its queued withdrawals --------------------------------
+	# Measured on the KTON pool's mainnet state and messages of 2026-11-30 .. 12-02:
+	# - The pool changes its lending round at the first message after a validator-set change. With no
+	#   message for a whole set after a loan, the round changes one set late, the repayment no longer
+	#   changes it, and from then on a queued withdrawal larger than what the pool kept makes the next
+	#   change impossible: deposits and the controller's repayment are rejected (0x9285).
+	#   One touch after the set change keeps the rounds in step (`lst_pool_touch`).
+	# - At request_loan the pool keeps the queued withdrawal at today's rate plus 10; the next change of
+	#   round also needs the governance fee and the withdrawal at the new rate. A request for exactly
+	#   what the pool offers, less a cushion when something is queued, leaves that (`lst_exact_loan`);
+	#   and because it is exact, a withdrawal that lands between this read and the request makes the
+	#   pool refuse it (0xf102) instead of lending what the withdrawal needs.
+	LST_POOL_TOUCH_GRAM = 0.3
+	LST_LOAN_CUSHION_GRAM = 1000
+
+	def lst_setting_on(self, name: str) -> bool:
+		"""True only for an explicit boolean true (or 1), like accept_profit_share."""
+		value = self.local.db.get(name, False)
+		if value is True or (isinstance(value, int) and not isinstance(value, bool) and value == 1):
+			return True
+		if value not in (False, None, 0):
+			self.local.add_log(f"{name} has an unexpected value {value!r}; treated as off", "warning")
+		return False
+
+	def get_liquid_pool_storage(self) -> dict:
+		"""What the pool has in storage (get_pool_full_data_raw); raises if it cannot be read exactly."""
+		pool_addr = self.GetLiquidPoolAddr()
+		result = self.liteClient.run(f"runmethodfull {pool_addr} get_pool_full_data_raw")
+		return parse_pool_full_data_raw(result)
+
+	def TouchLiquidPoolAfterSetChange(self):
+		"""Once per validator set: if the pool's round can change now, send the message that changes it.
+
+		Decided from storage: the round to finalise has no borrower out. (With a borrower out the
+		change waits for the repayment, which brings the money: nothing to send.) Whether somebody
+		else already changed the round in this set cannot be told from storage; then the touch
+		changes nothing and its value comes back less fees. Never raises.
+		"""
+		try:
+			if not self.lst_setting_on("lst_pool_touch"):
+				return
+			set_start = self.get_config_34().start_work_time
+			if self.local.db.get("lst_pool_touch_set") == set_start:
+				return
+			pool = self.get_liquid_pool_storage()
+			if pool["halted"]:
+				self.local.add_log("TouchLiquidPoolAfterSetChange: the pool is halted; nothing sent", "warning")
+			elif pool["prev_active"] > 0:
+				self.local.add_log(f"TouchLiquidPoolAfterSetChange: round {pool['prev_round']} still has a borrower out; the repayment changes the round", "debug")
+			else:
+				wallet = self.GetValidatorWallet()
+				body_path = self.tempDir + self.nodeName + wallet.name + "_pool_touch.boc"
+				with get_package_resource_path('mytoncore', 'contracts/liquid-staking/pool-touch.fif') as fift_script:
+					self.fift.run([str(fift_script), body_path])
+				signed = self.SignBocWithWallet(wallet, body_path, self.GetLiquidPoolAddr(), self.LST_POOL_TOUCH_GRAM)
+				self.SendFile(signed, wallet)
+				self.local.add_log(f"TouchLiquidPoolAfterSetChange: touch sent for the validator set of {set_start} (pool round {pool['cur_round']})", "info")
+			self.local.db["lst_pool_touch_set"] = set_start
+			self.local.save()
+		except Exception as e:
+			self.local.add_log(f"TouchLiquidPoolAfterSetChange error: {e}", "error")
+
+	def exact_loan(self, offer: int, min_loan: int) -> int | None:
+		"""Whole GRAM to request as both min and max, from the pool's offer (loan + interest, nano); None = keep the usual request."""
+		try:
+			pool = self.get_liquid_pool_storage()
+		except Exception as e:
+			# never lose an election over this read: the usual request is what the node always sent
+			self.local.add_log(f"CreateLoanRequest: lst_exact_loan is on but the pool could not be read ({e}); sending the usual request", "error")
+			return None
+		rate = pool["interest_rate"]
+		nano = offer * 16777216 // (16777216 + rate)   # the pool returns loan + floor(loan * rate / 2^24)
+		if nano + nano * rate // 16777216 < offer:
+			nano += 1                                    # the division above can land one nano under the loan
+		loan = nano // 10**9
+		queued = pool["requested_for_withdrawal"] > 0
+		if queued:
+			loan -= self.LST_LOAN_CUSHION_GRAM
+		if loan < min_loan:
+			# only with a withdrawal queued: without one the pool's own check already made the loan >= min_loan
+			raise Exception(f"CreateLoanRequest error: the pool offers {nano / 10**9:.0f}"
+				+ (f" with a withdrawal queued; leaving it {self.LST_LOAN_CUSHION_GRAM}" if queued else "; whole GRAM")
+				+ f" would make the loan {loan}, below min_loan {min_loan}")
+		return loan
+
 	def CreateLoanRequest(self, controllerAddr):
 		self.local.add_log("start CreateLoanRequest function", "debug")
 		min_loan = self.local.db.get("min_loan", 41000)
@@ -2705,8 +2791,14 @@ class MyTonCore:
 			return
 
 		# Проверить наличие средств у ликвидного пула
-		if self.calculate_loan_amount(min_loan, max_loan, max_interest) == -1:
+		offer = self.calculate_loan_amount(min_loan, max_loan, max_interest)
+		if offer == -1:
 			raise Exception("CreateLoanRequest error: The liquid pool cannot issue the required amount of credit")
+		if self.lst_setting_on("lst_exact_loan"):
+			exact = self.exact_loan(offer, min_loan)
+			if exact is not None:
+				self.local.add_log(f"CreateLoanRequest: requesting exactly {exact} (the pool offers {offer / 10**9:.3f} with interest; settings {min_loan}..{max_loan})", "info")
+				min_loan = max_loan = exact
 
 		# Проверить хватает ли ставки валидатора
 		min_amount, validator_amount = self.GetControllerRequiredBalanceForLoan(controllerAddr, max_loan, max_interest)

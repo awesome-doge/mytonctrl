@@ -47,6 +47,36 @@ def lc_result_to_list(text: str) -> list[Any]:
     return data
 
 
+_POOL_ROUND = r"\[\s*\S+\s+(\d+)\s+(\d+)\s+(-?\d+)\s+(-?\d+)\s+(-?\d+)\s+(-?\d+)\s*\]"
+_POOL_RAW = re.compile(
+    r"result:\s*\[\s*(-?\d+)\s+(-?\d+)\s+(-?\d+)\s+(-?\d+)\s+-?\d+\s+-?\d+\s+-?\d+\s+-?\d+\s+"   # 0 state, 1 halted, 2 total, 3 interest, 4..7
+    + _POOL_ROUND + r"\s+" + _POOL_ROUND                                                                    # 8 previous round, 9 current round
+    + r"\s+-?\d+\s+-?\d+\s+-?\d+\s+-?\d+\s+-?\d+\s+-?\d+\s+"                                           # 10..15
+    + r"CS\{Cell\{[0-9a-fA-F]*\} bits: \d+\.\.\d+; refs: \d+\.\.\d+\}\s+"                                 # 16 jetton minter
+    + r"(\d+)\s+\S+\s+-?\d+\s+\S+\s+(\d+)\s"                                                              # 17 supply, 18, 19, 20, 21 requested for withdrawal
+)
+
+
+def parse_pool_full_data_raw(text: str) -> dict[str, int | bool]:
+    """The few fields of an LSP v2 pool's ``get_pool_full_data_raw`` that the node needs, from lite-client output.
+
+    ``lc_result_to_list`` cannot read this result (the slices print as ``CS{Cell{..} bits: ..; refs: ..}``),
+    and only the storage getter runs in lite-client at all: ``get_pool_full_data`` and
+    ``calculate_loan_amount`` read the configuration and end with "error 7" there.
+    Raises on anything that is not exactly the expected shape, so a changed layout is never read as numbers.
+    """
+    m = _POOL_RAW.search(text)
+    if m is None:
+        raise Exception(f"Failed to parse get_pool_full_data_raw: {text[-600:]}")
+    v = [int(x) for x in m.groups()]
+    return {
+        "state": v[0], "halted": v[1] != 0, "total_balance": v[2], "interest_rate": v[3],
+        "prev_round": v[4], "prev_active": v[5], "prev_borrowed": v[6],
+        "cur_round": v[10], "cur_active": v[11], "cur_borrowed": v[12],
+        "supply": v[16], "requested_for_withdrawal": v[17],
+    }
+
+
 def tlb_to_json(text: str) -> dict[str, Any]:
     # Replace brackets
     start = 0
