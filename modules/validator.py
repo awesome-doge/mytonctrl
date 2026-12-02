@@ -51,15 +51,20 @@ class ValidatorModule(MtcModule):
             self.ton.PoolsUpdateValidatorSet()
         if use_liquid_staking:
             self.ton.ControllersUpdateValidatorSet()
+        pending = False
         try:
             self.ton.RecoverStake()
             if self.ton.using_validator():
                 self.ton.ElectionEntry()
+        except Exception as e:
+            # a message of this wallet may still be on its way: another one now could take its seqno
+            pending = "WaitTransaction" in str(e)
+            raise
         finally:
             # fork (LSP v2): last, after everything the elections need, and never in their way —
             # ElectionEntry often raises (a controller that cannot borrow this round), so this
             # runs whatever happened above, and nothing it does can raise.
-            if use_liquid_staking:
+            if use_liquid_staking and not pending:
                 self.ton.TouchLiquidPoolAfterSetChange()
 
     def vote_election_entry(self) -> None:

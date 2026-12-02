@@ -8,6 +8,7 @@ import json
 import re
 
 from mypylib.mypylib import parse
+from mytoncore.vm_stack import parse_result_stack
 
 
 def lc_result_to_list(text: str) -> list[Any]:
@@ -47,33 +48,49 @@ def lc_result_to_list(text: str) -> list[Any]:
     return data
 
 
-_POOL_ROUND = r"\[\s*\S+\s+(\d+)\s+(\d+)\s+(-?\d+)\s+(-?\d+)\s+(-?\d+)\s+(-?\d+)\s*\]"
-_POOL_RAW = re.compile(
-    r"result:\s*\[\s*(-?\d+)\s+(-?\d+)\s+(-?\d+)\s+(-?\d+)\s+-?\d+\s+-?\d+\s+-?\d+\s+-?\d+\s+"   # 0 state, 1 halted, 2 total, 3 interest, 4..7
-    + _POOL_ROUND + r"\s+" + _POOL_ROUND                                                                    # 8 previous round, 9 current round
-    + r"\s+-?\d+\s+-?\d+\s+-?\d+\s+-?\d+\s+-?\d+\s+-?\d+\s+"                                           # 10..15
-    + r"CS\{Cell\{[0-9a-fA-F]*\} bits: \d+\.\.\d+; refs: \d+\.\.\d+\}\s+"                                 # 16 jetton minter
-    + r"(\d+)\s+\S+\s+-?\d+\s+\S+\s+(\d+)\s"                                                              # 17 supply, 18, 19, 20, 21 requested for withdrawal
-)
+_POOL_RESULT_LINE = re.compile(r"(?m)^[^\S\n]*result:[^\n]*$")
+
+
+def _pool_int(value: str, name: str) -> int:
+    if re.fullmatch(r"-?\d+", value) is None:
+        raise ValueError(f"{name} is not a number: {value[:40]!r}")
+    return int(value)
+
+
+def _pool_round(value: str, name: str) -> list[int]:
+    """A lending round: [borrowers dict or (), round id, active borrowers, borrowed, expected, returned, profit]."""
+    items = parse_result_stack("result: " + value)
+    if len(items) != 7:
+        raise ValueError(f"{name} has {len(items)} entries, expected 7")
+    return [_pool_int(x, name) for x in items[1:]]
 
 
 def parse_pool_full_data_raw(text: str) -> dict[str, int | bool]:
-    """The few fields of an LSP v2 pool's ``get_pool_full_data_raw`` that the node needs, from lite-client output.
+    """The fields of an LSP v2 pool's ``get_pool_full_data_raw`` that the node needs, from lite-client output.
 
-    ``lc_result_to_list`` cannot read this result (the slices print as ``CS{Cell{..} bits: ..; refs: ..}``),
-    and only the storage getter runs in lite-client at all: ``get_pool_full_data`` and
-    ``calculate_loan_amount`` read the configuration and end with "error 7" there.
-    Raises on anything that is not exactly the expected shape, so a changed layout is never read as numbers.
+    ``lc_result_to_list`` cannot read this result (slices print as ``CS{Cell{..} bits: ..; refs: ..}``), and only
+    the storage getter runs in lite-client at all: ``get_pool_full_data`` and ``calculate_loan_amount`` read the
+    configuration and end with "error 7" there.
+    The result line must be exactly the 34 entries of the KTON fork's layout, with numbers where numbers are
+    expected; anything else raises, so a changed layout is never read as numbers.
     """
-    m = _POOL_RAW.search(text)
-    if m is None:
-        raise Exception(f"Failed to parse get_pool_full_data_raw: {text[-600:]}")
-    v = [int(x) for x in m.groups()]
+    lines = _POOL_RESULT_LINE.findall(text)
+    if len(lines) != 1:
+        raise ValueError(f"get_pool_full_data_raw: {len(lines)} result lines, expected 1: {text[-300:]!r}")
+    stack = parse_result_stack(lines[0])
+    if len(stack) != 34:
+        raise ValueError(f"get_pool_full_data_raw: {len(stack)} entries, expected 34")
+    prev, cur = _pool_round(stack[8], "previous round"), _pool_round(stack[9], "current round")
+    for i in (4, 5, 6, 10, 11, 12, 13, 15, 19, 23):   # the other plain numbers of the layout: they must be there
+        _pool_int(stack[i], f"entry {i}")
     return {
-        "state": v[0], "halted": v[1] != 0, "total_balance": v[2], "interest_rate": v[3],
-        "prev_round": v[4], "prev_active": v[5], "prev_borrowed": v[6],
-        "cur_round": v[10], "cur_active": v[11], "cur_borrowed": v[12],
-        "supply": v[16], "requested_for_withdrawal": v[17],
+        "state": _pool_int(stack[0], "state"), "halted": _pool_int(stack[1], "halted") != 0,
+        "total_balance": _pool_int(stack[2], "total_balance"), "interest_rate": _pool_int(stack[3], "interest_rate"),
+        "saved_validator_set_hash": _pool_int(stack[7], "saved_validator_set_hash"),
+        "prev_round": prev[0], "prev_active": prev[1], "prev_borrowed": prev[2],
+        "cur_round": cur[0], "cur_active": cur[1], "cur_borrowed": cur[2],
+        "disbalance_tolerance": _pool_int(stack[14], "disbalance_tolerance"),
+        "supply": _pool_int(stack[17], "supply"), "requested_for_withdrawal": _pool_int(stack[21], "requested_for_withdrawal"),
     }
 
 

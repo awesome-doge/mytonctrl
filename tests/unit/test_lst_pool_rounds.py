@@ -23,10 +23,15 @@ from mytoncore.mytoncore import MyTonCore
 from mytoncore.output import parse_pool_full_data_raw
 
 HERE = os.path.dirname(__file__)
-RAW = open(os.path.join(HERE, "fixtures", "kton_pool_full_data_raw_2026-12-02.txt")).read()  # real lite-client output
+# Real lite-client output: the pool on 2026-12-02 (nothing queued, a borrower out) and at the mainnet block of
+# 2026-12-01 13:47:58Z, between the repayment and the loan of the incident (10,191 KTON queued, no borrower out).
+RAW = open(os.path.join(HERE, "fixtures", "kton_pool_full_data_raw_2026-12-02.txt")).read()
+QUEUED = open(os.path.join(HERE, "fixtures", "kton_pool_full_data_raw_2026-12-01_queued.txt")).read()
+HASH = "112196406379244593604169868852826879300881027233527203247015463148207080267948"
 POOL = "EQA9HwEZD_tONfVz6lJS0PVKR5viEiEGyj9AuQewGQVnXPg0"
 CONTROLLER = "Ef_0000000000000000000000000000000000000000000000"
-STORAGE = {"halted": False, "prev_active": 0, "prev_round": 753, "cur_round": 754, "interest_rate": 10405, "requested_for_withdrawal": 0}
+STORAGE = {"halted": False, "prev_active": 0, "prev_round": 753, "cur_round": 754, "interest_rate": 10405, "requested_for_withdrawal": 0,
+           "saved_validator_set_hash": int(HASH)}
 
 
 class _Wallet:
@@ -41,36 +46,70 @@ class _Set:
 # ---- reading the pool ---------------------------------------------------------------------------
 
 def test_the_real_lite_client_output_is_read():
-    d = parse_pool_full_data_raw(RAW)
-    assert d == {"state": 0, "halted": False, "total_balance": 2039028570003729, "interest_rate": 10405,
-                 "prev_round": 754, "prev_active": 1, "prev_borrowed": 2040352388491404,
-                 "cur_round": 755, "cur_active": 0, "cur_borrowed": 0,
-                 "supply": 1859334540200436, "requested_for_withdrawal": 0}
+    assert parse_pool_full_data_raw(RAW) == {
+        "state": 0, "halted": False, "total_balance": 2039028570003729, "interest_rate": 10405, "saved_validator_set_hash": int(HASH),
+        "prev_round": 754, "prev_active": 1, "prev_borrowed": 2040352388491404, "cur_round": 755, "cur_active": 0, "cur_borrowed": 0,
+        "disbalance_tolerance": 255, "supply": 1859334540200436, "requested_for_withdrawal": 0}
 
 
-def test_a_queued_withdrawal_is_read():
-    """With a withdrawal queued, entries 18 and 20 are cells (C{..}) instead of () and entry 21 is the amount."""
-    text = RAW.replace("1859334540200436 () 0 () 0 CS{", "1859334540200436 C{0A83B075E7BEABB34C239791C7E0D350F8D03E1458813DD5A2729D2FF817336F} 0 C{0A83B075E7BEABB34C239791C7E0D350F8D03E1458813DD5A2729D2FF817336F} 10191060519620 CS{")
-    assert text != RAW
-    d = parse_pool_full_data_raw(text)
-    assert d["requested_for_withdrawal"] == 10191060519620 and d["supply"] == 1859334540200436
+def test_the_real_output_with_a_withdrawal_queued_is_read():
+    """Entry 20 is then a slice (``CS{Cell{..} bits: ..; refs: ..}``, with spaces in it), not ``()``."""
+    assert "() 0 CS{Cell{00a3800d" in QUEUED
+    d = parse_pool_full_data_raw(QUEUED)
+    assert d["requested_for_withdrawal"] == 10191060519620 and d["supply"] == 1869525600720056
+    assert (d["prev_round"], d["prev_active"], d["prev_borrowed"]) == (753, 0, 2024982863804734)
+    assert d["saved_validator_set_hash"] == 4926928835279569608762384655075364005721093721120407043316669420545342702626
+
+
+def _result(text):
+    return next(line for line in text.splitlines() if line.startswith("result:"))
 
 
 @pytest.mark.parametrize("text", [
-    "result: error 7",                                  # what get_pool_full_data and calculate_loan_amount give in lite-client
+    "result: error 7",                                               # what get_pool_full_data and calculate_loan_amount give in lite-client
     "",
     "result:  [ 0 0 1 2 ]",
-    RAW.replace("754 1 2040352388491404", "754 1"),      # a round with fewer fields
-    RAW.replace("result:  [ 0 0 ", "result:  [ 0 "),     # one entry short at the front
+    RAW.replace("754 1 2040352388491404", "754 1"),                   # a round with fewer fields
+    RAW.replace("result:  [ 0 0 ", "result:  [ 0 "),                  # one entry short at the front
+    _result(RAW)[:_result(RAW).index(" CS{", 600)],                   # cut off after the withdrawal entries
+    _result(RAW).rstrip().rstrip("]") + " 7 ]",                       # one entry more
+    _result(RAW).rstrip().rstrip("]") ,                               # no closing bracket
+    "result: [ 1 2 3 ]\n" + RAW,                                      # two result lines
+    RAW.replace(" 10405 ", " C{0A83} "),                              # a cell where the interest rate is
+    RAW.replace("255 0 CS{", "() 0 CS{"),                             # nothing where the disbalance tolerance is
 ])
 def test_anything_else_raises_instead_of_being_read_as_numbers(text):
     with pytest.raises(Exception):
         parse_pool_full_data_raw(text)
 
 
+def test_the_node_reads_the_storage_getter_of_the_configured_pool(ton: MyTonCore, monkeypatch):
+    asked = []
+    monkeypatch.setattr(ton, "GetLiquidPoolAddr", lambda: POOL)
+    monkeypatch.setattr(ton.liteClient, "run", lambda cmd, **kw: asked.append(cmd) or QUEUED)
+    assert ton.get_liquid_pool_storage()["requested_for_withdrawal"] == 10191060519620
+    assert asked == [f"runmethodfull {POOL} get_pool_full_data_raw"]
+    monkeypatch.setattr(ton.liteClient, "run", lambda cmd, **kw: "result: error 7")
+    with pytest.raises(Exception):
+        ton.get_liquid_pool_storage()
+
+
 def test_settings_are_registered_and_off_by_default():
     for name in ("lst_pool_touch", "lst_exact_loan"):
         assert SETTINGS[name].mode == "liquid-staking" and SETTINGS[name].default_value is False
+
+
+@pytest.mark.parametrize("name", ["lst_pool_touch", "lst_exact_loan"])
+def test_only_true_or_false_can_be_stored(cli, ton: MyTonCore, monkeypatch, name):
+    stored = []
+    monkeypatch.setattr(ton, "SetSettings", lambda key, value: stored.append((key, value)))
+    for value in ("True", "on", "1", "yes"):
+        out = cli.execute(f"set {name} {value} --force")
+        if value != "True":
+            assert "must be true or false" in out
+    assert stored == [(name, "true")]
+    cli.execute(f"set {name} FALSE --force")
+    assert stored[-1] == (name, "false")
 
 
 @pytest.mark.parametrize("value,on", [(True, True), (1, True), (False, False), (None, False), (0, False), ("true", False), ("on", False), (2, False)])
@@ -81,8 +120,13 @@ def test_only_an_explicit_true_turns_a_setting_on(ton: MyTonCore, value, on):
 
 # ---- the touch ----------------------------------------------------------------------------------
 
-def _touch(ton: MyTonCore, monkeypatch, storage, set_start=1796230920, send=None):
-    calls, signed, sent, logs = [], [], [], []
+SET1, SET2, SET3 = 1796230920, 1796296456, 1796361992
+H1, H2 = int(HASH), int(HASH) + 1   # the pool's saved validator-set hash before and after a change of round
+
+
+def _loop(ton: MyTonCore, monkeypatch, storage, set_start, send=None):
+    """One pass of the election loop's last step; returns (fift calls, signed, sent, logs, saves)."""
+    calls, signed, sent, logs, saves = [], [], [], [], []
     monkeypatch.setattr(ton, "get_config_34", lambda *a, **kw: _Set(set_start))
     if isinstance(storage, Exception):
         def boom():
@@ -96,65 +140,113 @@ def _touch(ton: MyTonCore, monkeypatch, storage, set_start=1796230920, send=None
     monkeypatch.setattr(ton, "SignBocWithWallet", lambda wallet, path, dest, coins, **kw: signed.append((path, dest, coins)) or path + ".signed")
     monkeypatch.setattr(ton, "SendFile", send or (lambda path, wallet=None, **kw: sent.append(path)))
     monkeypatch.setattr(ton.local, "add_log", lambda text, level="info": logs.append((level, text)))
-    monkeypatch.setattr(ton.local, "save", lambda *a, **kw: None)
+    monkeypatch.setattr(ton.local, "save", lambda *a, **kw: saves.append(dict(ton.local.db.get("lst_pool_touch_state") or {})))
     ton.TouchLiquidPoolAfterSetChange()
-    return calls, signed, sent, logs
+    return calls, signed, sent, logs, saves
+
+
+def _on(ton):
+    ton.local.db["lst_pool_touch"] = True
+    ton.local.db.pop("lst_pool_touch_state", None)
+
+
+def _pool(hash_, prev_active=0, **kw):
+    return {**STORAGE, "saved_validator_set_hash": hash_, "prev_active": prev_active, **kw}
 
 
 def test_off_by_default_nothing_is_read_or_sent(ton: MyTonCore, monkeypatch):
     ton.local.db.pop("lst_pool_touch", None)
-    ton.local.db.pop("lst_pool_touch_set", None)
-    calls, signed, sent, logs = _touch(ton, monkeypatch, RuntimeError("must not be read"))
-    assert (calls, signed, sent, logs) == ([], [], [], []) and "lst_pool_touch_set" not in ton.local.db
+    ton.local.db.pop("lst_pool_touch_state", None)
+    calls, signed, sent, logs, saves = _loop(ton, monkeypatch, RuntimeError("must not be read"), SET1)
+    assert (calls, signed, sent, logs, saves) == ([], [], [], [], []) and "lst_pool_touch_state" not in ton.local.db
 
 
-def test_the_round_can_change_one_touch_is_sent_and_only_once_per_set(ton: MyTonCore, monkeypatch):
-    ton.local.db["lst_pool_touch"] = True
-    ton.local.db.pop("lst_pool_touch_set", None)
-    calls, signed, sent, _ = _touch(ton, monkeypatch, STORAGE)
+def test_a_set_change_with_no_change_of_round_gets_one_touch_and_the_count_is_saved_before_sending(ton: MyTonCore, monkeypatch):
+    _on(ton)
+    assert _loop(ton, monkeypatch, _pool(H1, prev_active=1), SET1)[2] == []          # the loan's set: a borrower is out
+    calls, signed, sent, _, saves = _loop(ton, monkeypatch, _pool(H1), SET2)          # next set, the pool as it was: touch
     assert len(calls) == 1 and calls[0][0].endswith("contracts/liquid-staking/pool-touch.fif") and calls[0][1].endswith("wallet_001_pool_touch.boc")
     assert signed == [(calls[0][1], POOL, 0.3)] and sent == [calls[0][1] + ".signed"]
-    assert ton.local.db["lst_pool_touch_set"] == 1796230920
-    assert _touch(ton, monkeypatch, RuntimeError("must not be read again in the same set"))[:3] == ([], [], [])
-    calls, _, sent, _ = _touch(ton, monkeypatch, STORAGE, set_start=1796296456)   # the next set
-    assert len(calls) == 1 and len(sent) == 1 and ton.local.db["lst_pool_touch_set"] == 1796296456
+    assert saves[0]["attempts"] == 1 and saves[0]["set"] == SET2, "counted and saved before the message leaves"
+    assert _loop(ton, monkeypatch, _pool(H2, prev_active=1), SET2)[2] == []          # the round changed: nothing more
+    assert _loop(ton, monkeypatch, _pool(H2, prev_active=0), SET2)[2] == []          # even with no borrower out
+    assert ton.local.db["lst_pool_touch_state"] == {"set": SET2, "base": str(H1), "last": str(H2), "attempts": 1}
 
 
-def test_a_borrower_still_out_or_a_halted_pool_nothing_is_sent_and_the_set_is_done(ton: MyTonCore, monkeypatch):
-    for storage in ({**STORAGE, "prev_active": 1}, {**STORAGE, "halted": True}):
-        ton.local.db["lst_pool_touch"] = True
-        ton.local.db.pop("lst_pool_touch_set", None)
-        calls, signed, sent, _ = _touch(ton, monkeypatch, storage)
-        assert (calls, signed, sent) == ([], [], []) and ton.local.db["lst_pool_touch_set"] == 1796230920
+def test_somebody_else_changed_the_round_first_nothing_is_sent(ton: MyTonCore, monkeypatch):
+    _on(ton)
+    _loop(ton, monkeypatch, _pool(H1, prev_active=1), SET1)
+    assert _loop(ton, monkeypatch, _pool(H2, prev_active=1), SET2)[2] == []          # a deposit rotated it before the node looked
+    assert _loop(ton, monkeypatch, _pool(H2, prev_active=0), SET2)[2] == []
 
 
-def test_a_failed_read_or_send_never_raises_and_is_tried_again(ton: MyTonCore, monkeypatch):
-    ton.local.db["lst_pool_touch"] = True
-    ton.local.db.pop("lst_pool_touch_set", None)
-    _, _, sent, logs = _touch(ton, monkeypatch, Exception("Failed to parse get_pool_full_data_raw"))
-    assert sent == [] and "lst_pool_touch_set" not in ton.local.db and any(level == "error" for level, _ in logs)
-
-    def refuse(path, wallet=None, **kw):
-        raise Exception("SendFile error: liteserver")
-    _, _, _, logs = _touch(ton, monkeypatch, STORAGE, send=refuse)
-    assert "lst_pool_touch_set" not in ton.local.db and any("SendFile error" in text for level, text in logs if level == "error")
-    _, _, sent, _ = _touch(ton, monkeypatch, STORAGE)
-    assert len(sent) == 1 and ton.local.db["lst_pool_touch_set"] == 1796230920
+def test_a_borrower_out_at_the_start_of_the_set_is_looked_at_again_later(ton: MyTonCore, monkeypatch):
+    """The round to finalise still has its borrower: nothing to send. The repayment changes the round itself; if it
+    could not, and the borrower is gone with the round unchanged, the touch is sent then — the set is not 'done'."""
+    _on(ton)
+    _loop(ton, monkeypatch, _pool(H1, prev_active=1), SET1)
+    assert _loop(ton, monkeypatch, _pool(H1, prev_active=1), SET2)[2] == []
+    assert len(_loop(ton, monkeypatch, _pool(H1, prev_active=0), SET2)[2]) == 1
 
 
-def test_the_touch_body_script_is_packaged():
+def test_a_halted_pool_gets_nothing_and_is_looked_at_again(ton: MyTonCore, monkeypatch):
+    _on(ton)
+    _loop(ton, monkeypatch, _pool(H1, prev_active=1), SET1)
+    _, _, sent, logs, _ = _loop(ton, monkeypatch, _pool(H1, halted=True), SET2)
+    assert sent == [] and any(level == "warning" and "halted" in text for level, text in logs)
+    assert len(_loop(ton, monkeypatch, _pool(H1), SET2)[2]) == 1, "unhalted later in the same set: the touch still goes"
+
+
+def test_never_more_than_two_touches_in_a_set_even_when_every_send_times_out(ton: MyTonCore, monkeypatch):
+    _on(ton)
+    _loop(ton, monkeypatch, _pool(H1, prev_active=1), SET1)
+    tried = []
+
+    def times_out(path, wallet=None, **kw):
+        tried.append(path)
+        raise Exception("WaitTransaction error: time out")
+    errors = []
+    for _ in range(6):
+        logs = _loop(ton, monkeypatch, _pool(H1), SET2, send=times_out)[3]
+        errors += [text for level, text in logs if level == "error" and "no more are sent" in text]
+    assert len(tried) == MyTonCore.LST_POOL_TOUCH_ATTEMPTS == 2 and len(errors) == 1
+    assert len(_loop(ton, monkeypatch, _pool(H1), SET3)[2]) == 1, "the next set starts a new count"
+
+
+def test_a_failed_read_never_raises_changes_nothing_and_is_tried_again(ton: MyTonCore, monkeypatch):
+    _on(ton)
+    _loop(ton, monkeypatch, _pool(H1, prev_active=1), SET1)
+    before = dict(ton.local.db["lst_pool_touch_state"])
+    _, _, sent, logs, _ = _loop(ton, monkeypatch, ValueError("get_pool_full_data_raw: 33 entries, expected 34"), SET2)
+    assert sent == [] and ton.local.db["lst_pool_touch_state"] == before and any(level == "error" for level, _ in logs)
+    assert len(_loop(ton, monkeypatch, _pool(H1), SET2)[2]) == 1
+
+
+def test_the_first_run_ever_takes_the_pool_as_it_is_and_a_node_that_was_down_still_knows(ton: MyTonCore, monkeypatch):
+    _on(ton)
+    assert len(_loop(ton, monkeypatch, _pool(H1), SET1)[2]) == 1          # nothing known: one touch at most (it changes nothing if the round already changed)
+    _on(ton)
+    _loop(ton, monkeypatch, _pool(H1, prev_active=1), SET1)
+    assert len(_loop(ton, monkeypatch, _pool(H1), SET3)[2]) == 1          # the node missed SET2 entirely: the pool still shows the old hash
+    ton.local.db["lst_pool_touch_state"] = {"set": "x", "base": 1}        # a damaged record is replaced, not trusted
+    _loop(ton, monkeypatch, _pool(H2, prev_active=1), SET3)
+    assert ton.local.db["lst_pool_touch_state"] == {"set": SET3, "base": str(H2), "last": str(H2), "attempts": 0}
+
+
+def test_the_touch_body_script_is_packaged_and_is_the_pool_touch():
     from mytoncore.utils import get_package_resource_path
     with get_package_resource_path('mytoncore', 'contracts/liquid-staking/pool-touch.fif') as path:
-        text = open(path).read()
-    assert "0x4bc7c2df 32 u, now 64 u," in text
+        lines = [line.strip() for line in open(path).read().splitlines() if line.strip() and not line.strip().startswith("//")]
+    assert "<b 0x4bc7c2df 32 u, now 64 u, b> 2 boc+>B" in lines and lines[-1] == "file-base B>file"
+    assert '$1 "pool_touch.boc" replace-if-null =: file-base' in lines
 
 
 class _Ton:
-    def __init__(self, fail):
-        self.order, self.fail = [], fail
+    def __init__(self, fail=None, liquid=True):
+        self.order, self.fail, self.liquid = [], fail, liquid
 
     def using_pool(self): return False
-    def using_liquid_staking(self): return True
+    def using_liquid_staking(self): return self.liquid
     def using_validator(self): return True
     def ControllersUpdateValidatorSet(self): self.order.append("controllers")
     def RecoverStake(self): self.order.append("recover")
@@ -162,20 +254,35 @@ class _Ton:
     def ElectionEntry(self):
         self.order.append("election")
         if self.fail:
-            raise Exception("CreateLoanRequest error: The liquid pool cannot issue the required amount of credit")
+            raise Exception(self.fail)
 
     def TouchLiquidPoolAfterSetChange(self): self.order.append("touch")
 
 
-def test_the_touch_comes_last_in_the_election_loop_even_when_the_election_entry_raises():
+def _elections(**kw):
     module = ValidatorModule.__new__(ValidatorModule)
-    module.ton = _Ton(fail=False)
+    module.ton = _Ton(**kw)
+    return module
+
+
+def test_the_touch_comes_last_in_the_election_loop_even_when_the_election_entry_raises():
+    module = _elections()
     module.run_elections()
     assert module.ton.order == ["controllers", "recover", "election", "touch"]
-    module.ton = _Ton(fail=True)
+    module = _elections(fail="CreateLoanRequest error: The liquid pool cannot issue the required amount of credit")
     with pytest.raises(Exception, match="cannot issue"):
         module.run_elections()
     assert module.ton.order == ["controllers", "recover", "election", "touch"]
+
+
+def test_no_touch_while_a_message_of_the_wallet_may_still_be_on_its_way_and_none_without_liquid_staking():
+    module = _elections(fail="WaitTransaction error: time out")
+    with pytest.raises(Exception, match="WaitTransaction"):
+        module.run_elections()
+    assert module.ton.order == ["controllers", "recover", "election"]
+    module = _elections(liquid=False)
+    module.run_elections()
+    assert module.ton.order == ["recover", "election"]
 
 
 # ---- the exact loan -----------------------------------------------------------------------------
