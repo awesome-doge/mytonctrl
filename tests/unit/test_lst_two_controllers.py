@@ -35,6 +35,11 @@ def test_the_plan(args, want):
     assert plan(*args) == want
 
 
+def test_a_half_under_min_loan_is_not_split():
+    assert plan(3060000, 3110000, 3110000, 0, 3060000, 4000, 1000, True, 1600000) == 3060000
+    assert plan(3060000, 3110000, 3110000, 0, 3060000, 4000, 1000, True, 1553000) == 1553000
+
+
 def _node(ton: MyTonCore, monkeypatch, total=4000000, balance=None, other=None, own=10000, two=True, reserve=4000, queued=0, stop=(), using=(C1, C2)):
     logs, reads = [], []
     ton.local.db.update(lst_two_controllers=two, lst_loan_reserve=reserve, max_interest_percent=0.17, stop_controllers_list=list(stop), using_controllers=list(using))

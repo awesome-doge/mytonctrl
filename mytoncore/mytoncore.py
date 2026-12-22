@@ -2859,7 +2859,7 @@ class MyTonCore:
 	#   hold it. Over that limit, and only if the other controller holds no loan and could take the rest, half.
 	#   If the other one already lends, or cannot, this one takes all it is offered.
 	@staticmethod
-	def loan_plan(loan: int, balance: int, total: int, queued: int, pool_max: int, reserve: int, cushion: int, split: bool) -> int:
+	def loan_plan(loan: int, balance: int, total: int, queued: int, pool_max: int, reserve: int, cushion: int, split: bool, min_loan: int = 0) -> int:
 		"""Whole GRAM, from whole GRAM. `split`: the other controller holds nothing and can borrow."""
 		keep = max(reserve, cushion if queued > 0 else 0)
 		if reserve > 0:
@@ -2867,7 +2867,7 @@ class MyTonCore:
 		elif queued > 0:
 			loan -= cushion
 		usable = total - queued - keep
-		if split and usable > pool_max:
+		if split and usable > pool_max and (usable + 1) // 2 >= min_loan:   # a half under min_loan would never be lent
 			loan = min(loan, (usable + 1) // 2)
 		return loan
 
@@ -2923,7 +2923,7 @@ class MyTonCore:
 				pool_max = pool["max_loan_per_validator"] // gram
 				split = (two and total // gram - owed > pool_max
 					and self.other_controller_should_get_half(controller_addr, (total // gram + 1) // 2))
-				planned = self.loan_plan(loan, balance, total // gram, owed, pool_max, reserve, self.LST_LOAN_CUSHION_GRAM, split)
+				planned = self.loan_plan(loan, balance, total // gram, owed, pool_max, reserve, self.LST_LOAN_CUSHION_GRAM, split, min_loan)
 			except Exception as e:   # never lose an election over these reads: the exact loan as without the two settings
 				self.local.add_log(f"exact_loan: could not plan the loan ({e}); asking for the pool's offer", "error")
 		if planned is not None:
