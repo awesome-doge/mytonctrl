@@ -2852,7 +2852,51 @@ class MyTonCore:
 		except Exception as e:
 			self.local.add_log(f"TouchLiquidPoolAfterSetChange error: {e}", "error")
 
-	def exact_loan(self, offer: int, min_loan: int) -> int | None:
+	# ---- fork (LSP v2): how much to borrow with two controllers and money left for instant withdrawals ----
+	# Worked out anew at every loan from the chain alone, so there is no mode to switch and no state to keep:
+	# - `lst_loan_reserve` GRAM stay in the pool at each loan (instant withdrawals may use them until the next one);
+	# - with `lst_two_controllers` on, one controller takes everything while the pool's per-controller limit can
+	#   hold it. Over that limit, and only if the other controller holds no loan and could take the rest, half.
+	#   If the other one already lends, or cannot, this one takes all it is offered.
+	@staticmethod
+	def loan_plan(loan: int, balance: int, total: int, queued: int, pool_max: int, reserve: int, cushion: int, split: bool) -> int:
+		"""Whole GRAM, from whole GRAM. `split`: the other controller holds nothing and can borrow."""
+		keep = max(reserve, cushion if queued > 0 else 0)
+		if reserve > 0:
+			loan = min(loan, balance - queued - 10 - keep)
+		elif queued > 0:
+			loan -= cushion
+		usable = total - queued - keep
+		if split and usable > pool_max:
+			loan = min(loan, (usable + 1) // 2)
+		return loan
+
+	def other_controller_should_get_half(self, controller_addr: str, half: int) -> bool:
+		"""Read only; raises if a controller cannot be read."""
+		stopped = self.local.db.get("stop_controllers_list") or []
+		using = self.local.db.get("using_controllers", list())
+		for other in self.GetControllers():
+			if other == controller_addr or other not in using or other in stopped:
+				continue
+			data = self.GetControllerData(other)
+			if data is None:
+				raise Exception(f"controller {other} could not be read")
+			if data["borrowed_amount"] > 0 or data["state"] != 0 or data["halted"] != 0 or data["approved"] != -1:
+				return False
+			max_interest = int(self.local.db.get("max_interest_percent", 1.5) / 100 * 16777216)
+			need, own = self.GetControllerRequiredBalanceForLoan(other, half, max_interest)
+			return need <= own
+		return False
+
+	def loan_reserve(self) -> int:
+		value = self.local.db.get("lst_loan_reserve", 0)
+		if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 100000:
+			return value
+		if value is not None:
+			self.local.add_log(f"lst_loan_reserve has an unexpected value {value!r}; treated as 0", "warning")
+		return 0
+
+	def exact_loan(self, offer: int, min_loan: int, controller_addr: str | None = None) -> int | None:
 		"""Whole GRAM to request as both min and max, from the pool's offer (loan + interest, nano); None = keep the usual request."""
 		try:
 			pool = self.get_liquid_pool_storage()
@@ -2866,12 +2910,31 @@ class MyTonCore:
 			nano += 1                                    # the division above can land one nano under the loan
 		loan = nano // 10**9
 		queued = pool["requested_for_withdrawal"] > 0
-		if queued:
+		reserve, two = self.loan_reserve(), controller_addr is not None and self.lst_setting_on("lst_two_controllers")
+		planned = None
+		if reserve > 0 or two:
+			try:
+				gram = 10**9
+				total, supply = pool["total_balance"], pool["supply"]
+				owed = -(-pool["requested_for_withdrawal"] * total // supply // gram) if queued else 0   # rounded up
+				balance = int(self.GetAccount(self.GetLiquidPoolAddr()).balance)
+				if balance <= 0:
+					raise Exception("the pool's balance could not be read")
+				pool_max = pool["max_loan_per_validator"] // gram
+				split = (two and total // gram - owed > pool_max
+					and self.other_controller_should_get_half(controller_addr, (total // gram + 1) // 2))
+				planned = self.loan_plan(loan, balance, total // gram, owed, pool_max, reserve, self.LST_LOAN_CUSHION_GRAM, split)
+			except Exception as e:   # never lose an election over these reads: the exact loan as without the two settings
+				self.local.add_log(f"exact_loan: could not plan the loan ({e}); asking for the pool's offer", "error")
+		if planned is not None:
+			loan = planned
+		elif queued:
 			loan -= self.LST_LOAN_CUSHION_GRAM
 		if loan < min_loan:
 			# only with a withdrawal queued: without one the pool's own check already made the loan >= min_loan
 			raise Exception(f"CreateLoanRequest error: the pool offers {nano / 10**9:.0f}"
 				+ (f" with a withdrawal queued; leaving it {self.LST_LOAN_CUSHION_GRAM}" if queued else "; whole GRAM")
+				+ (f"; planned with reserve {reserve}" if planned is not None else "")
 				+ f" would make the loan {loan}, below min_loan {min_loan}")
 		return loan
 
@@ -2893,7 +2956,7 @@ class MyTonCore:
 		if offer == -1:
 			raise Exception("CreateLoanRequest error: The liquid pool cannot issue the required amount of credit")
 		if self.lst_setting_on("lst_exact_loan"):
-			exact = self.exact_loan(offer, min_loan)
+			exact = self.exact_loan(offer, min_loan, controllerAddr)
 			if exact is not None:
 				self.local.add_log(f"CreateLoanRequest: requesting exactly {exact} (the pool offers {offer / 10**9:.3f} with interest; settings {min_loan}..{max_loan})", "info")
 				min_loan = max_loan = exact

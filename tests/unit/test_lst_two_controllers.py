@@ -1,0 +1,104 @@
+"""Fork guard — LSP v2: the size of a loan with two controllers and a reserve for instant withdrawals.
+
+Rules checked here:
+- both settings off: the exact loan is what it was, and nothing more is read;
+- the reserve stays in the pool at every loan; a limit that already leaves more is not lowered further;
+- half is borrowed only when one controller cannot hold everything and the other holds nothing and can borrow;
+- anything unreadable gives the exact loan without the two settings, never a lost election.
+"""
+
+import pytest
+
+from modules import SETTINGS
+from mytoncore.mytoncore import MyTonCore
+
+G = 10**9
+C1, C2 = "Ef_1", "Ef_2"
+plan = MyTonCore.loan_plan
+REST = {"state": 0, "halted": 0, "approved": -1, "borrowed_amount": 0}
+
+
+@pytest.mark.parametrize("args,want", [
+    # loan offered, balance, total, queued, pool_max, reserve, cushion, split
+    ((2101302, 2105414, 2105414, 0, 3060000, 4000, 1000, True), 2101302),    # the 1/512 the pool keeps back is already more than the reserve
+    ((3060000, 4000000, 4000000, 0, 3060000, 4000, 1000, True), 1998000),    # over the limit: half of what is left after the reserve
+    ((3060000, 4000000, 4000000, 0, 3060000, 4000, 1000, False), 3060000),   # the other one cannot, or lends already: everything
+    ((2000000, 2002010, 4000000, 0, 3060000, 4000, 1000, False), 1998000),   # the second half leaves the reserve
+    ((3058000, 3064000, 3064000, 0, 3060000, 4000, 1000, True), 3058000),    # exactly the limit is still one controller
+    ((3058001, 3064011, 3064001, 0, 3060000, 4000, 1000, True), 1530001),
+    ((2090000, 2105414, 2105414, 10000, 3060000, 4000, 1000, True), 2090000),
+    ((2095404, 2105414, 2105414, 10000, 3060000, 4000, 1000, True), 2091404),
+    ((2095404, 2105414, 2105414, 10000, 3060000, 500, 1000, True), 2094404),  # a queued withdrawal keeps at least the cushion
+    ((2095404, 2105414, 2105414, 10000, 3060000, 0, 1000, False), 2094404),   # no reserve: as before
+])
+def test_the_plan(args, want):
+    assert plan(*args) == want
+
+
+def _node(ton: MyTonCore, monkeypatch, total=4000000, balance=None, other=None, own=10000, two=True, reserve=4000, queued=0, stop=(), using=(C1, C2)):
+    logs, reads = [], []
+    ton.local.db.update(lst_two_controllers=two, lst_loan_reserve=reserve, max_interest_percent=0.17, stop_controllers_list=list(stop), using_controllers=list(using))
+    monkeypatch.setattr(ton, "get_liquid_pool_storage", lambda: {"interest_rate": 0, "requested_for_withdrawal": queued * G, "total_balance": total * G, "supply": total * G, "max_loan_per_validator": 3060000 * G})
+    monkeypatch.setattr(ton, "GetLiquidPoolAddr", lambda: "EQpool")
+
+    def account(addr):
+        reads.append(addr)
+        if isinstance(balance, Exception):
+            raise balance
+        return type("A", (), {"balance": float(total if balance is None else balance)})()
+    monkeypatch.setattr(ton, "GetAccount", account)
+    monkeypatch.setattr(ton, "GetControllers", lambda: [C1, C2])
+    monkeypatch.setattr(ton, "GetControllerData", lambda addr: reads.append(addr) or (None if other == "unreadable" else {**REST, **(other or {})}))
+    monkeypatch.setattr(ton, "GetControllerRequiredBalanceForLoan", lambda addr, loan, interest: (144 * G + loan * G * interest // 16777216, own * G))
+    monkeypatch.setattr(ton.local, "add_log", lambda text, level="info": logs.append((level, text)))
+    return logs, reads
+
+
+def _loan(ton, offer=3060000, who=C1):
+    return ton.exact_loan(offer * G, 960000, who)
+
+
+def test_registered_and_off_by_default():
+    assert SETTINGS["lst_two_controllers"].default_value is False and SETTINGS["lst_loan_reserve"].default_value == 0
+
+
+def test_only_sensible_values_can_be_stored(cli, ton: MyTonCore, monkeypatch):
+    stored = []
+    monkeypatch.setattr(ton, "SetSettings", lambda key, value: stored.append((key, value)))
+    for bad in ("-1", "4000.5", "many", "100001"):
+        assert "must be a whole number" in cli.execute(f"set lst_loan_reserve {bad} --force")
+    assert "must be true or false" in cli.execute("set lst_two_controllers on --force")
+    assert stored == []
+    cli.execute("set lst_loan_reserve 4000 --force")
+    assert stored == [("lst_loan_reserve", "4000")]
+
+
+def test_both_off_is_the_loan_as_it_was_and_nothing_more_is_read(ton: MyTonCore, monkeypatch):
+    _, reads = _node(ton, monkeypatch, two=False, reserve=0)
+    assert _loan(ton) == 3060000 and reads == []
+
+
+def test_over_the_limit_the_other_one_gets_half(ton: MyTonCore, monkeypatch):
+    _node(ton, monkeypatch)
+    assert _loan(ton) == 1998000 and _loan(ton, who=C2) == 1998000
+
+
+@pytest.mark.parametrize("kw", [{"other": {"approved": 0}}, {"other": {"halted": -1}}, {"other": {"state": 3, "borrowed_amount": 1}}, {"other": {"state": 5}},
+                                {"own": 1000}, {"stop": (C2,)}, {"using": (C1,)}, {"two": False}])
+def test_everything_is_borrowed_when_the_other_one_lends_or_cannot(ton: MyTonCore, monkeypatch, kw):
+    _node(ton, monkeypatch, **kw)
+    assert _loan(ton) == 3060000
+
+
+@pytest.mark.parametrize("kw", [{"balance": Exception("lite-client")}, {"balance": 0}, {"other": "unreadable"}])
+def test_an_unreadable_chain_gives_the_plain_exact_loan(ton: MyTonCore, monkeypatch, kw):
+    logs, _ = _node(ton, monkeypatch, **kw)
+    assert _loan(ton) == 3060000 and any(level == "error" and "could not plan the loan" in text for level, text in logs)
+    _node(ton, monkeypatch, queued=5, **kw)
+    assert _loan(ton) == 3059000
+
+
+@pytest.mark.parametrize("value", [True, "4000", 4000.0, -1, 100001])
+def test_a_reserve_that_is_not_a_whole_number_is_none(ton: MyTonCore, value):
+    ton.local.db["lst_loan_reserve"] = value
+    assert ton.loan_reserve() == 0

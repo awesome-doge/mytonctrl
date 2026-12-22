@@ -49,7 +49,7 @@ def test_the_real_lite_client_output_is_read():
     assert parse_pool_full_data_raw(RAW) == {
         "state": 0, "halted": False, "total_balance": 2039028570003729, "interest_rate": 10405, "saved_validator_set_hash": int(HASH),
         "prev_round": 754, "prev_active": 1, "prev_borrowed": 2040352388491404, "cur_round": 755, "cur_active": 0, "cur_borrowed": 0,
-        "disbalance_tolerance": 255, "supply": 1859334540200436, "requested_for_withdrawal": 0}
+        "max_loan_per_validator": 2840000 * 10**9, "disbalance_tolerance": 255, "supply": 1859334540200436, "requested_for_withdrawal": 0}
 
 
 def test_the_real_output_with_a_withdrawal_queued_is_read():

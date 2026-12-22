@@ -52,6 +52,8 @@ SETTINGS = {
     'lst_pool_touch': Setting('liquid-staking', False, 'After each validator-set change send one touch to the liquid pool when its round can change (keeps a queued withdrawal from sticking the pool). true/false'),
     'lst_exact_loan': Setting('liquid-staking', False, 'Request exactly what the liquid pool offers (less a cushion when a withdrawal is queued), so the pool can always pay its next rotation. true/false'),
     'lst_controller_fallback': Setting('liquid-staking', False, 'If the first controller is not approved, halted, insolvent or short of its own funds, borrow with the other one instead of failing every election. true/false'),
+    'lst_two_controllers': Setting('liquid-staking', False, 'With lst_exact_loan: when the pool holds more than one controller may borrow and the other one can take the rest, borrow half. true/false'),
+    'lst_loan_reserve': Setting('liquid-staking', 0, 'With lst_exact_loan: GRAM left in the liquid pool at each loan, for instant withdrawals'),
     'accept_profit_share': Setting('liquid-staking', False, 'Send acceptable_profit_share in loan requests (LSP v2 controllers with a profit share). true/false'),
     'duplicateSendfile': Setting(None, True, 'Duplicate external to public Liteservers'),
     'sendTelemetry': Setting(None, True, 'Send node telemetry'),

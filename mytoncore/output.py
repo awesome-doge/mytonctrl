@@ -96,6 +96,7 @@ def parse_pool_full_data_raw(text: str) -> dict[str, int | bool]:
         "saved_validator_set_hash": _pool_int(stack[7], "saved_validator_set_hash"),
         "prev_round": prev[0], "prev_active": prev[1], "prev_borrowed": prev[2],
         "cur_round": cur[0], "cur_active": cur[1], "cur_borrowed": cur[2],
+        "max_loan_per_validator": _pool_int(stack[11], "max_loan_per_validator"),
         "disbalance_tolerance": _pool_int(stack[14], "disbalance_tolerance"),
         "supply": _pool_int(stack[17], "supply"), "requested_for_withdrawal": _pool_int(stack[21], "requested_for_withdrawal"),
     }
