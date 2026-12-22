@@ -686,7 +686,7 @@ class GeneralModule(MtcModule):
                     f"{{red}} Error: mode {setting.mode} is disabled.{{endc}} Use flag --force to set it anyway"
                 )
                 return
-        if name in ("lst_pool_touch", "lst_exact_loan"):
+        if name in ("lst_pool_touch", "lst_exact_loan", "lst_controller_fallback"):
             # fork (LSP v2): the same rule as accept_profit_share below — only true / false is stored.
             normalized = value.strip().lower()
             if normalized not in ("true", "false"):

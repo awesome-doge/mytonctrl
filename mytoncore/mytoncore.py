@@ -1044,7 +1044,7 @@ class MyTonCore:
 				raise Exception("Could not get pool with pool mode on")
 			addrB64 = pool.addrB64
 		elif useController:
-			controllerAddr = self.GetController(mode="stake")
+			controllerAddr = self.controller_able_to_borrow(self.GetController(mode="stake"))
 			self.CheckController(controllerAddr)
 			self.CreateLoanRequest(controllerAddr)
 			addrB64 = controllerAddr
@@ -2633,6 +2633,56 @@ class MyTonCore:
 			if mode == "vote" and self.IsControllerReadyToVote(controllerAddr):
 				return controllerAddr
 		raise Exception("Validator controller not found or not ready")
+
+	# ---- fork (LSP v2): the other controller when the first one cannot borrow -----------------------
+	# GetController always gives the first controller that is ready. If that one is not approved or has
+	# too little of its own, every election ends in the same error and the whole pool stays idle, while
+	# the other controller could borrow. Only what is known for certain before anything is sent counts
+	# here; a request that was sent and timed out never does, since its loan may still arrive and two
+	# controllers would then hold loans for one election.
+	def why_controller_cannot_borrow(self, controller_addr: str) -> str | None:
+		"""The reason, or None if it can, already has a loan, or the pool offers nothing to anyone."""
+		data = self.GetControllerData(controller_addr)
+		if data is None or data["borrowed_amount"] > 0:
+			return None
+		if data["halted"] != 0:
+			return "halted"
+		if data["state"] == 5:
+			return "insolvent"
+		if data["state"] != 0:
+			return None   # a request or a stake is under way
+		if data["approved"] != -1:
+			return "not approved"
+		min_loan = self.local.db.get("min_loan", 41000)
+		max_loan = self.local.db.get("max_loan", 43000)
+		max_interest = int(self.local.db.get("max_interest_percent", 1.5) / 100 * 16777216)
+		offer = self.calculate_loan_amount(min_loan, max_loan, max_interest)
+		if offer == -1:
+			return None
+		need, own = self.GetControllerRequiredBalanceForLoan(controller_addr, min(max_loan, offer // 10**9), max_interest)
+		if need > own:
+			return f"its own {own / 10**9:.0f} is under the {need / 10**9:.0f} the loan needs"
+		return None
+
+	def controller_able_to_borrow(self, controller_addr: str) -> str:
+		"""`controller_addr`, or with `lst_controller_fallback` on the other one if only that one can borrow. Never raises."""
+		try:
+			if not self.lst_setting_on("lst_controller_fallback"):
+				return controller_addr
+			reason = self.why_controller_cannot_borrow(controller_addr)
+			if reason is None:
+				return controller_addr
+			using = self.local.db.get("using_controllers", list())
+			for other in self.GetControllers():
+				if other == controller_addr or other not in using or not self.IsControllerReadyToStake(other):
+					continue
+				if self.why_controller_cannot_borrow(other) is None:
+					self.local.add_log(f"controller {controller_addr} cannot borrow ({reason}); using {other}", "error")
+					return other
+			self.local.add_log(f"controller {controller_addr} cannot borrow ({reason}) and no other controller can take over", "error")
+		except Exception as e:   # never lose an election over this check
+			self.local.add_log(f"controller_able_to_borrow error: {e}", "error")
+		return controller_addr
 
 	def GetControllerRequiredBalanceForLoan(self, controller_addr: str, credit: int, interest: int) -> tuple[int, int]:
 		cmd = f"runmethodfull {controller_addr} required_balance_for_loan {credit * 10 ** 9} {interest}"
