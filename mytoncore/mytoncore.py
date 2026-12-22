@@ -2640,8 +2640,8 @@ class MyTonCore:
 	# the other controller could borrow. Only what is known for certain before anything is sent counts
 	# here; a request that was sent and timed out never does, since its loan may still arrive and two
 	# controllers would then hold loans for one election.
-	def why_controller_cannot_borrow(self, controller_addr: str) -> str | None:
-		"""The reason, or None if it can, already has a loan, or the pool offers nothing to anyone."""
+	def why_controller_cannot_borrow(self, controller_addr: str, part: bool = False) -> str | None:
+		"""The reason, or None if it can, already has a loan, or the pool offers nothing to anyone. `part`: min_loan is enough."""
 		data = self.GetControllerData(controller_addr)
 		if data is None or data["borrowed_amount"] > 0:
 			return None
@@ -2659,7 +2659,7 @@ class MyTonCore:
 		offer = self.calculate_loan_amount(min_loan, max_loan, max_interest)
 		if offer == -1:
 			return None
-		need, own = self.GetControllerRequiredBalanceForLoan(controller_addr, min(max_loan, offer // 10**9), max_interest)
+		need, own = self.GetControllerRequiredBalanceForLoan(controller_addr, min_loan + 2 if part else min(max_loan, offer // 10**9), max_interest)
 		if need > own:
 			return f"its own {own / 10**9:.0f} is under the {need / 10**9:.0f} the loan needs"
 		return None
@@ -2697,6 +2697,12 @@ class MyTonCore:
 				if self.why_controller_cannot_borrow(other) is None:
 					self.local.add_log(f"controller {controller_addr} cannot borrow ({reason}); using {other}", "error")
 					return other
+			if self.lst_setting_on("lst_exact_loan") and (self.loan_reserve() > 0 or self.lst_setting_on("lst_two_controllers")):
+				# nobody can take the whole, and exact_loan asks for what own funds allow: whoever can take a part
+				for addr in [controller_addr] + [a for a in self.GetControllers() if a != controller_addr and a in using and self.IsControllerReadyToStake(a)]:
+					if self.why_controller_cannot_borrow(addr, part=True) is None:
+						self.local.add_log(f"controller {controller_addr} cannot borrow the whole ({reason}); {addr} borrows a part", "error")
+						return addr
 			self.local.add_log(f"controller {controller_addr} cannot borrow ({reason}) and no other controller can take over", "error")
 		except Exception as e:   # never lose an election over this check
 			self.local.add_log(f"controller_able_to_borrow error: {e}", "error")

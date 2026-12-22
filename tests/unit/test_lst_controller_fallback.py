@@ -112,3 +112,16 @@ def test_the_election_checks_and_borrows_with_the_same_controller():
     src = inspect.getsource(MyTonCore.ElectionEntry)
     a, b, c = (src.index(x) for x in ('self.controller_able_to_borrow(self.GetController(mode="stake"))', "self.CheckController(controllerAddr)", "self.CreateLoanRequest(controllerAddr)"))
     assert a < b < c
+
+
+@pytest.mark.parametrize("own,planned,want", [
+    ({C1: 1700, C2: 1900}, True, C2),    # only the second one can take min_loan (about 1,776 at 960,000)
+    ({C1: 1900, C2: 1900}, True, C1),    # both can take a part: the usual order
+    ({C1: 1700, C2: 1700}, True, C1),    # nobody can: the choice stands
+    ({C1: 1900, C2: 10000}, True, C2),   # the whole is better than a part
+    ({C1: 1700, C2: 1900}, False, C1),   # without the planned loan the whole would be asked for and refused
+])
+def test_when_nobody_can_take_the_whole_whoever_can_take_a_part_does(ton: MyTonCore, monkeypatch, own, planned, want):
+    _setup(ton, monkeypatch, own=own)
+    ton.local.db.update(lst_exact_loan=True, lst_two_controllers=planned, lst_loan_reserve=4000 if planned else 0)
+    assert ton.controller_able_to_borrow(C1) == want
