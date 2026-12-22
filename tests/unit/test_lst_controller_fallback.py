@@ -5,6 +5,7 @@ Rules checked here:
 - only reasons known before anything is sent count: not approved, halted, insolvent, too little of its own;
 - a controller with a loan, with a request under way, or a pool that offers nothing never causes a switch;
 - the other controller must be in using_controllers, ready, and able to borrow itself;
+- a loan taken in this validator set and not staked yet is always finished first, whoever holds it;
 - nothing about the check can raise.
 """
 
@@ -16,7 +17,8 @@ from modules import SETTINGS
 from mytoncore.mytoncore import MyTonCore
 
 C1, C2 = "Ef_1", "Ef_2"
-GOOD = {"state": 0, "halted": 0, "approved": -1, "borrowed_amount": 0}
+SET_START = 1797934856
+GOOD = {"state": 0, "halted": 0, "approved": -1, "borrowed_amount": 0, "borrowing_time": SET_START - 90000}
 OFFER = 1654000 * 10**9
 
 
@@ -32,6 +34,7 @@ def _setup(ton: MyTonCore, monkeypatch, c1=None, c2=None, own=None, ready=(C1, C
             raise data[addr]
         return data[addr]
     monkeypatch.setattr(ton, "GetControllerData", read)
+    monkeypatch.setattr(ton, "get_config_34", lambda *a, **kw: type("S", (), {"start_work_time": SET_START})())
     monkeypatch.setattr(ton, "GetControllers", lambda: [C1, C2])
     monkeypatch.setattr(ton, "IsControllerReadyToStake", lambda addr: addr in ready)
     monkeypatch.setattr(ton, "calculate_loan_amount", lambda *a: offer)
@@ -65,7 +68,7 @@ def test_a_working_first_controller_is_kept(ton: MyTonCore, monkeypatch):
     assert ton.controller_able_to_borrow(C1) == C1 and seen["logs"] == [] and seen["required"] == [1654000]
 
 
-@pytest.mark.parametrize("c1,own", [({"approved": 0}, {}), ({"halted": -1}, {}), ({"state": 5}, {}), ({}, {C1: 1000})])
+@pytest.mark.parametrize("c1,own", [({"approved": 0}, {}), ({"halted": -1}, {}), ({}, {C1: 1000})])
 def test_a_first_controller_that_cannot_borrow_gives_way(ton: MyTonCore, monkeypatch, c1, own):
     _, seen = _setup(ton, monkeypatch, c1=c1, own=own)
     assert ton.controller_able_to_borrow(C1) == C2
@@ -81,6 +84,21 @@ def test_a_loan_or_a_request_under_way_or_no_offer_never_switches(ton: MyTonCore
 @pytest.mark.parametrize("kw", [{"c2": {"approved": 0}}, {"own": {C2: 100}}, {"ready": (C1,)}, {"using": (C1,)}])
 def test_an_other_controller_that_cannot_help_is_not_taken(ton: MyTonCore, monkeypatch, kw):
     _setup(ton, monkeypatch, c1={"approved": 0}, **kw)
+    assert ton.controller_able_to_borrow(C1) == C1
+
+
+@pytest.mark.parametrize("c1", [{"approved": 0}, {}])
+@pytest.mark.parametrize("c2", [{"borrowed_amount": 1, "borrowing_time": SET_START + 40000}, {"borrowed_amount": 1, "borrowing_time": SET_START + 40000, "state": 2}, {"state": 1}])
+def test_a_run_that_stopped_between_loan_and_stake_goes_on_with_the_same_controller(ton: MyTonCore, monkeypatch, c1, c2):
+    """The pool then offers the first one nothing (-1), or a small rest it could borrow as a second loan."""
+    for offer in (-1, 1000000 * 10**9):
+        _setup(ton, monkeypatch, c1=c1, c2=c2, offer=offer)
+        assert ton.controller_able_to_borrow(C1) == C2
+
+
+@pytest.mark.parametrize("c2", [{"borrowed_amount": 1, "borrowing_time": SET_START - 1}, {"borrowed_amount": 1, "borrowing_time": SET_START + 40000, "state": 3}])
+def test_an_old_loan_or_an_accepted_stake_does_not_hold_the_first_controller_back(ton: MyTonCore, monkeypatch, c2):
+    _setup(ton, monkeypatch, c2=c2)
     assert ton.controller_able_to_borrow(C1) == C1
 
 

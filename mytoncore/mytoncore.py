@@ -2664,11 +2664,29 @@ class MyTonCore:
 			return f"its own {own / 10**9:.0f} is under the {need / 10**9:.0f} the loan needs"
 		return None
 
+	def controller_with_open_loan(self) -> str | None:
+		"""A controller that asked for or got a loan in this validator set and whose stake has not been accepted yet.
+
+		After a run that stopped between the loan and the stake, GetController would give the first controller
+		again: the loan of the other one would stay unstaked for the whole election, or both would borrow.
+		"""
+		set_start = self.get_config_34().start_work_time
+		for addr in self.local.db.get("using_controllers", list()):
+			data = self.GetControllerData(addr)
+			if data is None:
+				continue
+			if data["state"] == 1 or (data["state"] in (0, 2) and data["borrowed_amount"] > 0 and data["borrowing_time"] >= set_start):
+				return addr
+		return None
+
 	def controller_able_to_borrow(self, controller_addr: str) -> str:
 		"""`controller_addr`, or with `lst_controller_fallback` on the other one if only that one can borrow. Never raises."""
 		try:
 			if not self.lst_setting_on("lst_controller_fallback"):
 				return controller_addr
+			holder = self.controller_with_open_loan()
+			if holder is not None:
+				return holder
 			reason = self.why_controller_cannot_borrow(controller_addr)
 			if reason is None:
 				return controller_addr
