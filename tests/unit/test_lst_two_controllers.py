@@ -27,8 +27,8 @@ REST = {"state": 0, "halted": 0, "approved": -1, "borrowed_amount": 0}
     ((3058000, 3064000, 3064000, 0, 3060000, 4000, 1000, True), 3058000),    # exactly the limit is still one controller
     ((3058001, 3064011, 3064001, 0, 3060000, 4000, 1000, True), 1530001),
     ((2090000, 2105414, 2105414, 10000, 3060000, 4000, 1000, True), 2090000),
-    ((2095404, 2105414, 2105414, 10000, 3060000, 4000, 1000, True), 2091404),
-    ((2095404, 2105414, 2105414, 10000, 3060000, 500, 1000, True), 2094404),  # a queued withdrawal keeps at least the cushion
+    ((2095404, 2105414, 2105414, 10000, 3060000, 4000, 1000, True), 2090404),
+    ((2095404, 2105414, 2105414, 10000, 3060000, 500, 1000, True), 2093904),  # a queued withdrawal keeps its cushion besides the reserve
     ((2095404, 2105414, 2105414, 10000, 3060000, 0, 1000, False), 2094404),   # no reserve: as before
 ])
 def test_the_plan(args, want):
@@ -40,9 +40,9 @@ def test_a_half_under_min_loan_is_not_split():
     assert plan(3060000, 3110000, 3110000, 0, 3060000, 4000, 1000, True, 1553000) == 1553000
 
 
-def _node(ton: MyTonCore, monkeypatch, total=4000000, balance=None, other=None, own=10000, two=True, reserve=4000, queued=0, stop=(), using=(C1, C2)):
+def _node(ton: MyTonCore, monkeypatch, total=4000000, balance=None, other=None, own=10000, others=None, two=True, reserve=4000, queued=0, stop=(), using=(C1, C2)):
     logs, reads = [], []
-    ton.local.db.update(lst_two_controllers=two, lst_loan_reserve=reserve, max_interest_percent=0.17, stop_controllers_list=list(stop), using_controllers=list(using))
+    ton.local.db.update(lst_two_controllers=two, lst_loan_reserve=reserve, max_interest_percent=0.17, max_loan=3060000, stop_controllers_list=list(stop), using_controllers=list(using))
     monkeypatch.setattr(ton, "get_liquid_pool_storage", lambda: {"interest_rate": 0, "requested_for_withdrawal": queued * G, "total_balance": total * G, "supply": total * G, "max_loan_per_validator": 3060000 * G})
     monkeypatch.setattr(ton, "GetLiquidPoolAddr", lambda: "EQpool")
 
@@ -54,9 +54,25 @@ def _node(ton: MyTonCore, monkeypatch, total=4000000, balance=None, other=None, 
     monkeypatch.setattr(ton, "GetAccount", account)
     monkeypatch.setattr(ton, "GetControllers", lambda: [C1, C2])
     monkeypatch.setattr(ton, "GetControllerData", lambda addr: reads.append(addr) or (None if other == "unreadable" else {**REST, **(other or {})}))
-    monkeypatch.setattr(ton, "GetControllerRequiredBalanceForLoan", lambda addr, loan, interest: (144 * G + loan * G * interest // 16777216, own * G))
+    monkeypatch.setattr(ton, "GetControllerRequiredBalanceForLoan", lambda addr, loan, interest: (144 * G + loan * G * interest // 16777216, (own if others is None or addr != C2 else others) * G))
     monkeypatch.setattr(ton.local, "add_log", lambda text, level="info": logs.append((level, text)))
     return logs, reads
+
+
+def test_the_hosts_own_limit_counts_too(ton: MyTonCore, monkeypatch):
+    """Host 2,040,000, pool 3,060,000, total 2.96M: one would leave 920,000, too little for the other one, for good."""
+    _node(ton, monkeypatch, total=2960000)
+    ton.local.db["max_loan"] = 2040000
+    assert _loan(ton, offer=2040000) == 1478000
+
+
+def test_short_own_funds_borrow_what_they_allow(ton: MyTonCore, monkeypatch):
+    _node(ton, monkeypatch, total=6111000, own=4700, stop=(C2,))
+    loan = _loan(ton)
+    assert loan < 3060000 and 144 * G + loan * G * 28521 // 16777216 <= 4700 * G < 144 * G + (loan + 2) * G * 28521 // 16777216
+    _node(ton, monkeypatch, total=6111000, own=1000, stop=(C2,))
+    with pytest.raises(Exception, match="below min_loan"):
+        _loan(ton)
 
 
 def _loan(ton, offer=3060000, who=C1):
@@ -89,7 +105,7 @@ def test_over_the_limit_the_other_one_gets_half(ton: MyTonCore, monkeypatch):
 
 
 @pytest.mark.parametrize("kw", [{"other": {"approved": 0}}, {"other": {"halted": -1}}, {"other": {"state": 3, "borrowed_amount": 1}}, {"other": {"state": 5}},
-                                {"own": 1000}, {"stop": (C2,)}, {"using": (C1,)}, {"two": False}])
+                                {"others": 1000}, {"stop": (C2,)}, {"using": (C1,)}, {"two": False}])
 def test_everything_is_borrowed_when_the_other_one_lends_or_cannot(ton: MyTonCore, monkeypatch, kw):
     _node(ton, monkeypatch, **kw)
     assert _loan(ton) == 3060000

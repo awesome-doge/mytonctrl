@@ -2861,7 +2861,7 @@ class MyTonCore:
 	@staticmethod
 	def loan_plan(loan: int, balance: int, total: int, queued: int, pool_max: int, reserve: int, cushion: int, split: bool, min_loan: int = 0) -> int:
 		"""Whole GRAM, from whole GRAM. `split`: the other controller holds nothing and can borrow."""
-		keep = max(reserve, cushion if queued > 0 else 0)
+		keep = reserve + (cushion if queued > 0 else 0)   # an instant withdrawal can take the reserve, so a queue keeps its own
 		if reserve > 0:
 			loan = min(loan, balance - queued - 10 - keep)
 		elif queued > 0:
@@ -2920,10 +2920,15 @@ class MyTonCore:
 				balance = int(self.GetAccount(self.GetLiquidPoolAddr()).balance)
 				if balance <= 0:
 					raise Exception("the pool's balance could not be read")
-				pool_max = pool["max_loan_per_validator"] // gram
+				pool_max = min(pool["max_loan_per_validator"] // gram, int(self.local.db.get("max_loan", 43000)))   # what one controller can really get
 				split = (two and total // gram - owed > pool_max
 					and self.other_controller_should_get_half(controller_addr, (total // gram + 1) // 2))
 				planned = self.loan_plan(loan, balance, total // gram, owed, pool_max, reserve, self.LST_LOAN_CUSHION_GRAM, split, min_loan)
+				if controller_addr is not None:   # own funds for part of it only: ask for that part, the contract would refuse the whole
+					max_interest = int(self.local.db.get("max_interest_percent", 1.5) / 100 * 16777216)
+					need, own = self.GetControllerRequiredBalanceForLoan(controller_addr, planned, max_interest)
+					if need > own and max_interest > 0:
+						planned -= (need - own) * 16777216 // max_interest // gram + 1
 			except Exception as e:   # never lose an election over these reads: the exact loan as without the two settings
 				self.local.add_log(f"exact_loan: could not plan the loan ({e}); asking for the pool's offer", "error")
 		if planned is not None:
