@@ -2931,28 +2931,17 @@ class MyTonCore:
 			self.local.add_log(f"lst_loan_reserve has an unexpected value {value!r}; treated as 0", "warning")
 		return 0
 
-	def repaid_round_still_counts(self, pool: dict) -> bool:
+	@staticmethod
+	def repaid_round_still_counts(pool: dict) -> bool:
 		"""Whether a loan taken now could let one large withdrawal stop the pool at its next change of round.
 
 		When the pool accepts a queued withdrawal it adds the previous round's `borrowed` to its balance. If that round
 		is already repaid, its money is counted twice; once it is lent again the pool can owe more than it has, and then
-		even repayments bounce. Normally the last repayment changes the round. It does not if the round already changed
-		in this validator set: after a controller was halted, insolvent or late. Storage does not say in which set the
-		round changed; lst_pool_touch keeps that. Not known yet (its first look comes at the end of this loop, with a
-		touch): yes, and the next loop knows. Never raises.
+		even repayments bounce. Normally the last repayment changes the round and nothing is left here. It does not if
+		the round already changed in this validator set: after a controller was halted, insolvent or late.
+		If the round has not changed yet, lst_pool_touch changes it at the end of this loop and the next loop lends.
 		"""
-		if pool["prev_active"] > 0 or pool["prev_borrowed"] == 0:
-			return False
-		try:
-			set_start = self.get_config_34().start_work_time
-			state = self.local.db.get("lst_pool_touch_state")
-			if not isinstance(state, dict) or state.get("set") != set_start:
-				return True
-			# unchanged since the first look and no touch sent yet: the loan request itself changes the round
-			return str(pool["saved_validator_set_hash"]) != state.get("base") or state.get("attempts") != 0
-		except Exception as e:
-			self.local.add_log(f"repaid_round_still_counts: {e}; lending as usual", "error")
-			return False
+		return pool["prev_active"] == 0 and pool["prev_borrowed"] > 0
 
 	def exact_loan(self, offer: int, min_loan: int, controller_addr: str | None = None) -> int | None:
 		"""Whole GRAM to request as both min and max, from the pool's offer (loan + interest, nano); None = keep the usual request."""
@@ -2962,7 +2951,7 @@ class MyTonCore:
 			# never lose an election over this read: the usual request is what the node always sent
 			self.local.add_log(f"CreateLoanRequest: lst_exact_loan is on but the pool could not be read ({e}); sending the usual request", "error")
 			return None
-		if self.lst_setting_on("lst_pool_touch") and self.loan_reserve() > 0 and self.repaid_round_still_counts(pool):
+		if self.lst_setting_on("lst_pool_touch") and self.repaid_round_still_counts(pool):
 			raise Exception("CreateLoanRequest error: the round before is repaid but only leaves the pool at the next validator set; "
 				"until then the pool counts its money twice and would accept withdrawals it cannot pay. No loan before that")
 		rate = pool["interest_rate"]

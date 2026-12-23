@@ -135,58 +135,37 @@ def test_own_funds_that_cannot_be_read_leave_the_plan_as_it_is(ton: MyTonCore, m
 
 # ---- no loan while a repaid round still counts (random stories 2504, 1506 and 2418 of 2026-12-23: the pool stopped) ------------
 
-SET = 1798361517
-
-
-def _round(ton, monkeypatch, *, active=0, borrowed=2000000, hash_="new", state={"set": SET, "base": "old", "attempts": 0}, touch=True, set_=SET, **kw):
-    logs, _ = _node(ton, monkeypatch, two=False, **kw)
-    pool = {**ton.get_liquid_pool_storage(), "prev_active": active, "prev_borrowed": borrowed * G, "saved_validator_set_hash": hash_}
+def _round(ton, monkeypatch, *, active=0, borrowed=2000000, touch=True, reserve=4000):
+    _node(ton, monkeypatch, two=False, reserve=reserve)
+    pool = {**ton.get_liquid_pool_storage(), "prev_active": active, "prev_borrowed": borrowed * G}
     monkeypatch.setattr(ton, "get_liquid_pool_storage", lambda: pool)
-
-    def config():
-        if isinstance(set_, Exception):
-            raise set_
-        return type("C", (), {"start_work_time": set_})()
-    monkeypatch.setattr(ton, "get_config_34", config)
-    ton.local.db.update(lst_pool_touch=touch, lst_pool_touch_state=state)
-    return logs
+    ton.local.db.update(lst_pool_touch=touch)
 
 
-@pytest.mark.parametrize("kw", [
-    {},                                                               # the round changed in this set, then the last loan came back
-    {"hash_": "old", "state": {"set": SET, "base": "old", "attempts": 1}},   # it changed before the node's first look: the touch did nothing
-    {"state": {"set": SET - 65536, "base": "old", "attempts": 0}},    # first loop of a set: the look comes at its end
-    {"state": None}, {"state": "x"},
-])
-def test_no_loan_while_the_repaid_round_still_counts(ton: MyTonCore, monkeypatch, kw):
-    _round(ton, monkeypatch, **kw)
+@pytest.mark.parametrize("reserve", [4000, 0])
+@pytest.mark.parametrize("borrowed", [2000000, 1])
+@pytest.mark.parametrize("state", [None, {"set": 1, "base": "7", "attempts": 0}])   # what the node remembers of the round plays no part (review scenario B)
+def test_no_loan_while_the_repaid_round_still_counts(ton: MyTonCore, monkeypatch, reserve, borrowed, state):
+    _round(ton, monkeypatch, reserve=reserve, borrowed=borrowed)
+    ton.local.db["lst_pool_touch_state"] = state
     with pytest.raises(Exception, match="counts its money twice"):
         _loan(ton)
 
 
 @pytest.mark.parametrize("kw", [
-    {"active": 1},                                                    # the other one still has its loan: normal turns of two
-    {"borrowed": 0},                                                  # nothing was lent in that round
-    {"hash_": "old"},                                                 # the loan request itself changes the round
+    {"active": 1},                 # the other one still has its loan: normal turns of two
+    {"borrowed": 0},               # nothing was lent in that round: normal turns of one
+    {"touch": False},              # nothing would change the round for it: the loan request has to
 ])
-def test_the_loan_goes_out_in_every_normal_state(ton: MyTonCore, monkeypatch, kw):
+def test_the_loan_goes_out_otherwise(ton: MyTonCore, monkeypatch, kw):
     _round(ton, monkeypatch, **kw)
     assert _loan(ton) == 3060000
 
 
-@pytest.mark.parametrize("kw", [{"touch": False}, {"reserve": 0}])
-def test_the_guard_needs_the_touch_and_the_reserve(ton: MyTonCore, monkeypatch, kw):
-    _round(ton, monkeypatch, **kw)
-    assert _loan(ton) == 3060000
-
-
-def test_an_unreadable_validator_set_does_not_cost_the_loan(ton: MyTonCore, monkeypatch):
-    logs = _round(ton, monkeypatch, set_=Exception("lite-client"))
-    assert _loan(ton) == 3060000 and any("lending as usual" in text for _, text in logs)
-
-
-def test_the_leftover_limit_is_never_above_min_loan(ton: MyTonCore):
-    ton.local.db["min_loan"] = 41000
-    assert ton.leftover_limit() == 41000 * G
-    ton.local.db["min_loan"] = 960000
-    assert ton.leftover_limit() == 100000 * G
+@pytest.mark.parametrize("min_loan,debt,leftover", [(41000, 42000, False), (41000, 40000, True), (960000, 99000, True), (960000, 101000, False)])
+def test_a_debt_is_a_leftover_only_under_both_limits(ton: MyTonCore, monkeypatch, min_loan, debt, leftover):
+    _node(ton, monkeypatch, other={"state": 0, "borrowed_amount": debt * G, "borrowing_time": 100})
+    monkeypatch.setattr(ton, "get_config_34", lambda: type("C", (), {"start_work_time": 50})())
+    ton.local.db["min_loan"] = min_loan
+    assert ("still owes" in (ton.why_controller_cannot_borrow(C1) or "")) is leftover
+    assert (ton.controller_with_open_loan() is None) is leftover
