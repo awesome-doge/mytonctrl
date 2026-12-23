@@ -214,7 +214,7 @@ def _many(ton, monkeypatch, storage, set_start, times=100, **kw):
     return sum(len(_loop(ton, monkeypatch, storage, set_start, **kw)[2]) for _ in range(times))
 
 
-def test_never_more_than_two_messages_in_a_set_even_when_every_send_times_out(ton: MyTonCore, monkeypatch):
+def test_never_more_than_the_limit_in_a_set_even_when_every_send_times_out(ton: MyTonCore, monkeypatch):
     _on(ton)
     tried = []
 
@@ -222,12 +222,12 @@ def test_never_more_than_two_messages_in_a_set_even_when_every_send_times_out(to
         tried.append(path)
         raise Exception("WaitTransaction error: time out")
     errors = []
-    for _ in range(6):
+    for _ in range(12):
         logs = _loop(ton, monkeypatch, _pool(H1), SET2, send=times_out)[3]
         errors += [text for level, text in logs if level == "error" and "no more are sent" in text]
-    assert len(tried) == MyTonCore.LST_POOL_TOUCH_ATTEMPTS == 2 and len(errors) == 1
+    assert len(tried) == MyTonCore.LST_POOL_TOUCH_ATTEMPTS == 6 and len(errors) == 1
     assert _many(ton, monkeypatch, _pool(H1), SET2) == 0
-    assert _many(ton, monkeypatch, _pool(H1), SET3) == 2, "the next set starts a new count; an unchanged pool gets two and no more"
+    assert _many(ton, monkeypatch, _pool(H1), SET3) == MyTonCore.LST_POOL_TOUCH_ATTEMPTS, "the next set starts a new count; an unchanged pool gets no more than that"
 
 
 def test_failures_before_the_broadcast_do_not_use_up_the_attempts(ton: MyTonCore, monkeypatch):
@@ -247,7 +247,7 @@ def test_failures_before_the_broadcast_do_not_use_up_the_attempts(ton: MyTonCore
         monkeypatch.setattr(ton.local, "save", lambda *a, **kw: None)
         ton.TouchLiquidPoolAfterSetChange()
     assert ton.local.db["lst_pool_touch_state"]["attempts"] == 0
-    assert _many(ton, monkeypatch, _pool(H1), SET2) == 2
+    assert _many(ton, monkeypatch, _pool(H1), SET2) == MyTonCore.LST_POOL_TOUCH_ATTEMPTS
 
 
 def test_a_failed_read_never_raises_changes_nothing_and_is_tried_again(ton: MyTonCore, monkeypatch):
@@ -262,7 +262,7 @@ def test_a_failed_read_never_raises_changes_nothing_and_is_tried_again(ton: MyTo
 def test_what_the_node_cannot_know_is_decided_towards_sending(ton: MyTonCore, monkeypatch):
     """Each of these once went a whole validator set without a touch while the round could change."""
     _on(ton)                                                                  # the first run ever
-    assert _many(ton, monkeypatch, _pool(H1), SET1) == 2
+    assert _many(ton, monkeypatch, _pool(H1), SET1) == MyTonCore.LST_POOL_TOUCH_ATTEMPTS
     _on(ton)                                                                  # down across a repayment's rotation and a set change
     _loop(ton, monkeypatch, _pool(H1, prev_active=1), SET1)
     assert _many(ton, monkeypatch, _pool(H2), SET2) >= 1
@@ -277,7 +277,7 @@ def test_what_the_node_cannot_know_is_decided_towards_sending(ton: MyTonCore, mo
     assert _many(ton, monkeypatch, _pool(H2 + 5), SET3) >= 1
     _on(ton)                                                                  # the node missed a set entirely
     _loop(ton, monkeypatch, _pool(H1, prev_active=1), SET1)
-    assert _many(ton, monkeypatch, _pool(H1), SET3) == 2
+    assert _many(ton, monkeypatch, _pool(H1), SET3) == MyTonCore.LST_POOL_TOUCH_ATTEMPTS
     ton.local.db["lst_pool_touch_state"] = {"set": "x", "base": 1}            # a damaged record is replaced, not trusted
     _loop(ton, monkeypatch, _pool(H2, prev_active=1), SET3)
     assert ton.local.db["lst_pool_touch_state"] == {"set": SET3, "base": str(H2), "attempts": 0}
@@ -291,12 +291,12 @@ def test_a_validator_set_older_than_the_one_already_seen_changes_nothing(ton: My
     """lite-client falls back to public servers when the node is out of sync; one that is behind answers with the old set.
     Alternating answers must not start a new count each time."""
     _on(ton)
-    assert _many(ton, monkeypatch, _pool(H1), SET2) == 2
+    assert _many(ton, monkeypatch, _pool(H1), SET2) == MyTonCore.LST_POOL_TOUCH_ATTEMPTS
     sent = 0
     for i in range(20):
         sent += len(_loop(ton, monkeypatch, _pool(H1), SET1 if i % 2 == 0 else SET2)[2])
     assert sent == 0 and ton.local.db["lst_pool_touch_state"]["set"] == SET2
-    assert _many(ton, monkeypatch, _pool(H1), SET3) == 2
+    assert _many(ton, monkeypatch, _pool(H1), SET3) == MyTonCore.LST_POOL_TOUCH_ATTEMPTS
 
 
 def test_a_count_that_cannot_be_saved_does_not_cost_the_touch_and_still_bounds_it(ton: MyTonCore, monkeypatch):
@@ -316,7 +316,7 @@ def test_a_count_that_cannot_be_saved_does_not_cost_the_touch_and_still_bounds_i
             raise OSError("No space left on device")
         monkeypatch.setattr(ton.local, "save", full)
         ton.TouchLiquidPoolAfterSetChange()
-    assert len(sent) == 2
+    assert len(sent) == MyTonCore.LST_POOL_TOUCH_ATTEMPTS
 
 
 def test_two_controllers_taking_turns_never_get_a_touch(ton: MyTonCore, monkeypatch):

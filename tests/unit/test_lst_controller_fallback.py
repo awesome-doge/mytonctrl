@@ -152,10 +152,57 @@ def test_the_holder_of_a_loan_goes_on_though_stopped_or_sent_back_by_the_elector
         ton.controller_to_stake()
 
 
-def test_an_unreadable_controller_switches_to_nobody(ton: MyTonCore, monkeypatch):
+@pytest.mark.parametrize("answer", [RuntimeError("lite-client"), None])
+def test_an_unreadable_controller_costs_three_loops_and_never_the_election(ton: MyTonCore, monkeypatch, answer):
     data, _ = _setup(ton, monkeypatch, c1={"approved": 0})
-    data[C2] = RuntimeError("lite-client")
+    data[C2] = answer   # it may hold a loan: C1 must not borrow a second one because of one failed read
+    for _ in range(3):
+        with pytest.raises(Exception):
+            ton.controller_to_stake()
     assert ton.controller_to_stake() == C1
+    data[C2] = {**GOOD, "borrowed_amount": LOAN, "borrowing_time": SET_START + 100}
+    assert ton.controller_to_stake() == C2
+    data[C2] = answer
+    with pytest.raises(Exception):   # an answer starts the count again
+        ton.controller_to_stake()
+
+
+NEXT = SET_START + 65536
+
+
+@pytest.mark.parametrize("data,staked", [
+    ({"state": 3, "stake_at": NEXT}, True), ({"state": 2, "stake_at": NEXT}, True),
+    ({"state": 3, "stake_at": SET_START}, False),   # validating now: normal turns of two
+    ({"state": 0, "stake_at": NEXT}, False),        # the elector sent it back
+])
+def test_a_stake_for_this_election_is_seen_on_the_controller(ton: MyTonCore, monkeypatch, data, staked):
+    chain, _ = _setup(ton, monkeypatch, c1=data)
+    assert ton.controller_already_staked(NEXT) is staked
+    chain[C2] = RuntimeError("lite-client")
+    assert ton.controller_already_staked(NEXT) is staked
+
+
+def test_nobody_borrows_after_a_stake_whatever_the_electors_list_says():
+    source = inspect.getsource(MyTonCore.ElectionEntry)
+    assert source.index("controller_already_staked(startWorkTime)") < source.index("self.controller_to_stake()") < source.index("self.CreateLoanRequest(")
+
+
+@pytest.mark.parametrize("left,on,sent", [(119, True, False), (121, True, True), (119, False, True)])
+def test_no_new_loan_in_the_last_two_minutes(ton: MyTonCore, monkeypatch, left, on, sent):
+    _setup(ton, monkeypatch, on=on)
+    monkeypatch.setattr("mytoncore.mytoncore.time.time", lambda: 1000.0)
+    monkeypatch.setattr(ton, "get_config_34", lambda *a, **kw: type("S", (), {"start_work_time": 0, "end_work_time": 1000 + 8192 + left})())
+    monkeypatch.setattr(ton, "get_config_15", lambda *a, **kw: type("S", (), {"elections_end_before": 8192})())
+    ton.local.db["lst_exact_loan"] = True
+    monkeypatch.setattr(ton, "exact_loan", lambda *a: (_ for _ in ()).throw(RuntimeError("got there")))
+    with pytest.raises(Exception, match="got there" if sent else "too late to borrow"):
+        ton.CreateLoanRequest(C1)
+
+
+def test_a_loan_already_there_is_staked_in_the_last_two_minutes(ton: MyTonCore, monkeypatch):
+    _setup(ton, monkeypatch, c1={"borrowed_amount": LOAN})
+    monkeypatch.setattr(ton, "get_config_34", lambda *a, **kw: type("S", (), {"start_work_time": 0, "end_work_time": 0})())
+    assert ton.CreateLoanRequest(C1) is None
 
 
 @pytest.mark.parametrize("c1", [{"halted": -1}, {"approved": 0}])

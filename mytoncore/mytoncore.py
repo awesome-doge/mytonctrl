@@ -1044,6 +1044,8 @@ class MyTonCore:
 				raise Exception("Could not get pool with pool mode on")
 			addrB64 = pool.addrB64
 		elif useController:
+			if self.lst_setting_on("lst_controller_fallback") and self.controller_already_staked(startWorkTime):
+				return
 			controllerAddr = self.controller_to_stake()
 			self.CheckController(controllerAddr)
 			self.CreateLoanRequest(controllerAddr)
@@ -2649,6 +2651,9 @@ class MyTonCore:
 	# the other controller could borrow. Only what is known for certain before anything is sent counts
 	# here; a request that was sent and timed out never does, since its loan may still arrive and two
 	# controllers would then hold loans for one election.
+	LST_UNREAD_LOOPS = 3
+	LST_LAST_LOAN_SEC = 120   # a loan and its stake need several blocks each; a loan that misses the end lies idle for a round
+
 	def controller_to_stake(self) -> str:
 		"""GetController's choice, or with `lst_controller_fallback` on whoever holds a loan of this set, else whoever can borrow.
 
@@ -2658,9 +2663,13 @@ class MyTonCore:
 		try:
 			if self.lst_setting_on("lst_controller_fallback"):
 				holder = self.controller_with_open_loan()
+				self.unread_holders = 0
 				if holder is not None:
 					return holder
 		except Exception as e:   # not known who holds a loan: do not switch to anyone
+			self.unread_holders = getattr(self, "unread_holders", 0) + 1
+			if self.unread_holders <= self.LST_UNREAD_LOOPS:   # a loan may be open: look again next loop, but never lose an election to a getter that does not answer
+				raise
 			self.local.add_log(f"controller_to_stake error: {e}", "error")
 			return self.GetController(mode="stake")
 		return self.controller_able_to_borrow(self.GetController(mode="stake"))
@@ -2695,6 +2704,22 @@ class MyTonCore:
 			return f"its own {own / 10**9:.0f} is under the {need / 10**9:.0f} the loan needs"
 		return None
 
+	def controller_already_staked(self, start_work_time: int) -> bool:
+		"""One of this node's controllers has its stake with the elector for this very election.
+
+		A node stakes once per election. The elector's list can be old and the election's key can be lost; without this
+		look at the controllers the other one would then borrow too, for a stake the elector sends back.
+		"""
+		for addr in self.local.db.get("using_controllers", list()):
+			try:
+				data = self.GetControllerData(addr)
+			except Exception:   # controller_to_stake decides what an unreadable controller means
+				continue
+			if data is not None and data["state"] in (2, 3) and data["stake_at"] == start_work_time:
+				self.local.add_log(f"controller {addr} already has a stake for {start_work_time}", "info")
+				return True
+		return False
+
 	def controller_with_open_loan(self) -> str | None:
 		"""A controller that asked for or got a loan in this validator set and whose stake has not been accepted yet.
 
@@ -2706,7 +2731,7 @@ class MyTonCore:
 		for addr in self.local.db.get("using_controllers", list()):
 			data = self.GetControllerData(addr)
 			if data is None:
-				continue
+				raise Exception(f"controller {addr} could not be read")
 			if data["state"] == 1 or (data["state"] in (0, 2) and data["borrowed_amount"] >= self.leftover_limit() and data["borrowing_time"] >= set_start):
 				holders.append((data["halted"] != 0 or data["approved"] != -1, addr))
 		return min(holders, key=lambda h: h[0])[1] if holders else None   # two only after a refused repayment: the one that can stake
@@ -2825,7 +2850,7 @@ class MyTonCore:
 		result = self.liteClient.run(f"runmethodfull {pool_addr} get_pool_full_data_raw")
 		return parse_pool_full_data_raw(result)
 
-	LST_POOL_TOUCH_ATTEMPTS = 2
+	LST_POOL_TOUCH_ATTEMPTS = 6
 
 	def TouchLiquidPoolAfterSetChange(self):
 		"""If the pool has not changed its round in this validator set and can, send the message that changes it.
@@ -3040,6 +3065,10 @@ class MyTonCore:
 		offer = self.calculate_loan_amount(min_loan, max_loan, max_interest)
 		if offer == -1:
 			raise Exception("CreateLoanRequest error: The liquid pool cannot issue the required amount of credit")
+		if self.lst_setting_on("lst_controller_fallback"):
+			left = self.get_config_34().end_work_time - self.get_config_15().elections_end_before - time.time()
+			if left < self.LST_LAST_LOAN_SEC:
+				raise Exception(f"CreateLoanRequest error: {left:.0f} s before the end of the election, too late to borrow and still stake")
 		if self.lst_setting_on("lst_exact_loan"):
 			exact = self.exact_loan(offer, min_loan, controllerAddr)
 			if exact is not None:
