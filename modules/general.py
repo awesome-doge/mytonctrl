@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import List, Literal, Optional
 
+import re
 import stat
 import tempfile
 from pathlib import Path
@@ -693,9 +694,11 @@ class GeneralModule(MtcModule):
                 color_print(f"{{red}} Error: {name} must be true or false{{endc}}")
                 return
             value = normalized
-        if name == "lst_loan_reserve" and not (value.strip().isdigit() and int(value) <= 100000):
-            color_print(f"{{red}} Error: {name} must be a whole number of GRAM, 0 to 100000{{endc}}")
-            return
+        if name == "lst_loan_reserve":
+            value = value.strip()
+            if not re.fullmatch(r"0|[1-9][0-9]{0,5}", value, re.ASCII) or int(value) > 100000:   # "0100" would be stored as text and read as 0
+                color_print(f"{{red}} Error: {name} must be a whole number of GRAM, 0 to 100000{{endc}}")
+                return
         if name == "accept_profit_share":
             # fork (LSP v2): a string such as "True" or "on" would be stored as text, shown as
             # True in the settings table, and read as off — refuse anything but true / false,

@@ -1044,7 +1044,7 @@ class MyTonCore:
 				raise Exception("Could not get pool with pool mode on")
 			addrB64 = pool.addrB64
 		elif useController:
-			controllerAddr = self.controller_able_to_borrow(self.GetController(mode="stake"))
+			controllerAddr = self.controller_to_stake()
 			self.CheckController(controllerAddr)
 			self.CreateLoanRequest(controllerAddr)
 			addrB64 = controllerAddr
@@ -2640,6 +2640,27 @@ class MyTonCore:
 	# the other controller could borrow. Only what is known for certain before anything is sent counts
 	# here; a request that was sent and timed out never does, since its loan may still arrive and two
 	# controllers would then hold loans for one election.
+	# A loan under this can never be staked (config 17 asks for 300,000): it is what is left of an old one. After a write-off
+	# (return_available_funds) and a top-up the controller sends it back, the pool refuses it, and the bounce sets
+	# borrowing_time to now, so by its time alone it would look like a loan of this validator set, at every set.
+	LST_LEFTOVER_GRAM = 100000
+
+	def controller_to_stake(self) -> str:
+		"""GetController's choice, or with `lst_controller_fallback` on whoever holds a loan of this set, else whoever can borrow.
+
+		The holder comes before GetController: that one skips a stopped controller and one whose stake the elector
+		sent back, and with the other one locked it raises, so the loan would stay unstaked for the whole election.
+		"""
+		try:
+			if self.lst_setting_on("lst_controller_fallback"):
+				holder = self.controller_with_open_loan()
+				if holder is not None:
+					return holder
+		except Exception as e:   # not known who holds a loan: do not switch to anyone
+			self.local.add_log(f"controller_to_stake error: {e}", "error")
+			return self.GetController(mode="stake")
+		return self.controller_able_to_borrow(self.GetController(mode="stake"))
+
 	def why_controller_cannot_borrow(self, controller_addr: str, part: bool = False) -> str | None:
 		"""The reason, or None if it can, already has a loan, or the pool offers nothing to anyone. `part`: min_loan is enough."""
 		data = self.GetControllerData(controller_addr)
@@ -2651,10 +2672,12 @@ class MyTonCore:
 			return "insolvent"
 		if data["halted"] != 0:
 			return "halted"
-		if data["borrowed_amount"] > 0:
-			return None
 		if data["state"] != 0:
 			return None   # a request or a stake is under way
+		if 0 < data["borrowed_amount"] < self.LST_LEFTOVER_GRAM * 10**9:
+			return f"still owes {data['borrowed_amount'] / 10**9:.0f}, too little to stake and in the way of a new loan"
+		if data["borrowed_amount"] > 0:
+			return None
 		if data["approved"] != -1:
 			return "not approved"
 		min_loan = self.local.db.get("min_loan", 41000)
@@ -2679,7 +2702,7 @@ class MyTonCore:
 			data = self.GetControllerData(addr)
 			if data is None:
 				continue
-			if data["state"] == 1 or (data["state"] in (0, 2) and data["borrowed_amount"] > 0 and data["borrowing_time"] >= set_start):
+			if data["state"] == 1 or (data["state"] in (0, 2) and data["borrowed_amount"] >= self.LST_LEFTOVER_GRAM * 10**9 and data["borrowing_time"] >= set_start):
 				return addr
 		return None
 
@@ -2688,9 +2711,6 @@ class MyTonCore:
 		try:
 			if not self.lst_setting_on("lst_controller_fallback"):
 				return controller_addr
-			holder = self.controller_with_open_loan()
-			if holder is not None:
-				return holder
 			reason = self.why_controller_cannot_borrow(controller_addr)
 			if reason is None:
 				return controller_addr
@@ -2940,6 +2960,7 @@ class MyTonCore:
 					if need > own and max_interest > 0:
 						planned -= (need - own) * 16777216 // max_interest // gram + 1
 			except Exception as e:   # never lose an election over these reads: the exact loan as without the two settings
+				planned = None
 				self.local.add_log(f"exact_loan: could not plan the loan ({e}); asking for the pool's offer", "error")
 		if planned is not None:
 			loan = planned

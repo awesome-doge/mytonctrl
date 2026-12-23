@@ -86,7 +86,7 @@ def test_registered_and_off_by_default():
 def test_only_sensible_values_can_be_stored(cli, ton: MyTonCore, monkeypatch):
     stored = []
     monkeypatch.setattr(ton, "SetSettings", lambda key, value: stored.append((key, value)))
-    for bad in ("-1", "4000.5", "many", "100001"):
+    for bad in ("-1", "4000.5", "many", "100001", "0100", "²"):
         assert "must be a whole number" in cli.execute(f"set lst_loan_reserve {bad} --force")
     assert "must be true or false" in cli.execute("set lst_two_controllers on --force")
     assert stored == []
@@ -123,3 +123,9 @@ def test_an_unreadable_chain_gives_the_plain_exact_loan(ton: MyTonCore, monkeypa
 def test_a_reserve_that_is_not_a_whole_number_is_none(ton: MyTonCore, value):
     ton.local.db["lst_loan_reserve"] = value
     assert ton.loan_reserve() == 0
+
+
+def test_a_failure_after_the_plan_really_asks_for_the_pools_offer(ton: MyTonCore, monkeypatch):
+    logs, _ = _node(ton, monkeypatch, total=2000000)   # the plan would be 1,995,990
+    monkeypatch.setattr(ton, "GetControllerRequiredBalanceForLoan", lambda *a: (_ for _ in ()).throw(RuntimeError("lite-client")))
+    assert _loan(ton, offer=2000000) == 2000000 and any("asking for the pool's offer" in text for _, text in logs)

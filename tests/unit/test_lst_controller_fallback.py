@@ -20,6 +20,7 @@ C1, C2 = "Ef_1", "Ef_2"
 SET_START = 1797934856
 GOOD = {"state": 0, "halted": 0, "approved": -1, "borrowed_amount": 0, "borrowing_time": SET_START - 90000}
 OFFER = 1654000 * 10**9
+LOAN = 1900000 * 10**9
 
 
 def _setup(ton: MyTonCore, monkeypatch, c1=None, c2=None, own=None, ready=(C1, C2), using=(C1, C2), offer=OFFER, on=True):
@@ -37,6 +38,7 @@ def _setup(ton: MyTonCore, monkeypatch, c1=None, c2=None, own=None, ready=(C1, C
     monkeypatch.setattr(ton, "get_config_34", lambda *a, **kw: type("S", (), {"start_work_time": SET_START})())
     monkeypatch.setattr(ton, "GetControllers", lambda: [C1, C2])
     monkeypatch.setattr(ton, "IsControllerReadyToStake", lambda addr: addr in ready)
+    monkeypatch.setattr(ton, "GetController", lambda mode: next(a for a in (C1, C2) if a in ready))
     monkeypatch.setattr(ton, "calculate_loan_amount", lambda *a: offer)
     # controller.func required_balance_for_loan: 43.03 + 101 + loan * interest
     monkeypatch.setattr(ton, "GetControllerRequiredBalanceForLoan", lambda addr, loan, interest: seen["required"].append(loan) or (
@@ -69,14 +71,14 @@ def test_a_working_first_controller_is_kept(ton: MyTonCore, monkeypatch):
 
 
 @pytest.mark.parametrize("c1,own", [({"approved": 0}, {}), ({"halted": -1}, {}), ({}, {C1: 1000}),
-                                    ({"state": 5, "borrowed_amount": 1}, {}), ({"state": 3, "halted": -1, "borrowed_amount": 1}, {})])   # controller.func: insolvent always still owes
+                                    ({"state": 5, "borrowed_amount": LOAN}, {}), ({"state": 3, "halted": -1, "borrowed_amount": LOAN}, {})])   # controller.func: insolvent always still owes
 def test_a_first_controller_that_cannot_borrow_gives_way(ton: MyTonCore, monkeypatch, c1, own):
     _, seen = _setup(ton, monkeypatch, c1=c1, own=own)
     assert ton.controller_able_to_borrow(C1) == C2
     assert [level for level, _ in seen["logs"]] == ["error"] and "using Ef_2" in seen["logs"][0][1]
 
 
-@pytest.mark.parametrize("c1,offer", [({"borrowed_amount": 1, "approved": 0}, OFFER), ({"state": 1, "approved": 0}, OFFER), ({"state": 3}, OFFER), ({}, -1)])
+@pytest.mark.parametrize("c1,offer", [({"borrowed_amount": LOAN, "approved": 0}, OFFER), ({"state": 1, "approved": 0}, OFFER), ({"state": 3}, OFFER), ({}, -1)])
 def test_a_loan_or_a_request_under_way_or_no_offer_never_switches(ton: MyTonCore, monkeypatch, c1, offer):
     _setup(ton, monkeypatch, c1=c1, own={C1: 0}, offer=offer)
     assert ton.controller_able_to_borrow(C1) == C1
@@ -89,18 +91,18 @@ def test_an_other_controller_that_cannot_help_is_not_taken(ton: MyTonCore, monke
 
 
 @pytest.mark.parametrize("c1", [{"approved": 0}, {}])
-@pytest.mark.parametrize("c2", [{"borrowed_amount": 1, "borrowing_time": SET_START + 40000}, {"borrowed_amount": 1, "borrowing_time": SET_START + 40000, "state": 2}, {"state": 1}])
+@pytest.mark.parametrize("c2", [{"borrowed_amount": LOAN, "borrowing_time": SET_START + 40000}, {"borrowed_amount": LOAN, "borrowing_time": SET_START + 40000, "state": 2}, {"state": 1}])
 def test_a_run_that_stopped_between_loan_and_stake_goes_on_with_the_same_controller(ton: MyTonCore, monkeypatch, c1, c2):
     """The pool then offers the first one nothing (-1), or a small rest it could borrow as a second loan."""
     for offer in (-1, 1000000 * 10**9):
         _setup(ton, monkeypatch, c1=c1, c2=c2, offer=offer)
-        assert ton.controller_able_to_borrow(C1) == C2
+        assert ton.controller_to_stake() == C2
 
 
-@pytest.mark.parametrize("c2", [{"borrowed_amount": 1, "borrowing_time": SET_START - 1}, {"borrowed_amount": 1, "borrowing_time": SET_START + 40000, "state": 3}])
+@pytest.mark.parametrize("c2", [{"borrowed_amount": LOAN, "borrowing_time": SET_START - 1}, {"borrowed_amount": LOAN, "borrowing_time": SET_START + 40000, "state": 3}])
 def test_an_old_loan_or_an_accepted_stake_does_not_hold_the_first_controller_back(ton: MyTonCore, monkeypatch, c2):
     _setup(ton, monkeypatch, c2=c2)
-    assert ton.controller_able_to_borrow(C1) == C1
+    assert ton.controller_to_stake() == C1
 
 
 def test_a_failed_read_never_costs_the_election(ton: MyTonCore, monkeypatch):
@@ -111,7 +113,7 @@ def test_a_failed_read_never_costs_the_election(ton: MyTonCore, monkeypatch):
 
 def test_the_election_checks_and_borrows_with_the_same_controller():
     src = inspect.getsource(MyTonCore.ElectionEntry)
-    a, b, c = (src.index(x) for x in ('self.controller_able_to_borrow(self.GetController(mode="stake"))', "self.CheckController(controllerAddr)", "self.CreateLoanRequest(controllerAddr)"))
+    a, b, c = (src.index(x) for x in ("self.controller_to_stake()", "self.CheckController(controllerAddr)", "self.CreateLoanRequest(controllerAddr)"))
     assert a < b < c
 
 
@@ -132,3 +134,25 @@ def test_own_funds_exactly_enough_are_enough(ton: MyTonCore, monkeypatch):
     _setup(ton, monkeypatch)
     monkeypatch.setattr(ton, "GetControllerRequiredBalanceForLoan", lambda addr, loan, interest: (5 * 10**9, 5 * 10**9))
     assert ton.why_controller_cannot_borrow(C1) is None
+
+
+def test_what_is_left_of_a_written_off_loan_is_not_a_loan_of_this_set(ton: MyTonCore, monkeypatch):
+    """C1 insolvent, written off, topped up: the pool refuses the rest, and the bounce makes its borrowing_time now."""
+    _, seen = _setup(ton, monkeypatch, c1={"borrowed_amount": 16892 * 10**9, "borrowing_time": SET_START + 100})
+    assert ton.controller_to_stake() == C2 and "still owes 16892" in seen["logs"][0][1]
+
+
+def test_the_holder_of_a_loan_goes_on_though_stopped_or_sent_back_by_the_elector(ton: MyTonCore, monkeypatch):
+    held = {"borrowed_amount": LOAN, "borrowing_time": SET_START + 100}
+    _setup(ton, monkeypatch, c1={"state": 3, "borrowed_amount": LOAN}, c2=held, ready=())
+    monkeypatch.setattr(ton, "GetController", lambda mode: (_ for _ in ()).throw(Exception("not found or not ready")))
+    assert ton.controller_to_stake() == C2
+    ton.local.db["lst_controller_fallback"] = False
+    with pytest.raises(Exception, match="not ready"):
+        ton.controller_to_stake()
+
+
+def test_an_unreadable_controller_switches_to_nobody(ton: MyTonCore, monkeypatch):
+    data, _ = _setup(ton, monkeypatch, c1={"approved": 0})
+    data[C2] = RuntimeError("lite-client")
+    assert ton.controller_to_stake() == C1
