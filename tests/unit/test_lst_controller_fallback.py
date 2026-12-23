@@ -176,10 +176,25 @@ NEXT = SET_START + 65536
     ({"state": 0, "stake_at": NEXT}, False),        # the elector sent it back
 ])
 def test_a_stake_for_this_election_is_seen_on_the_controller(ton: MyTonCore, monkeypatch, data, staked):
-    chain, _ = _setup(ton, monkeypatch, c1=data)
+    _setup(ton, monkeypatch, c1=data)
     assert ton.controller_already_staked(NEXT) is staked
-    chain[C2] = RuntimeError("lite-client")
-    assert ton.controller_already_staked(NEXT) is staked
+
+
+@pytest.mark.parametrize("answer", [RuntimeError("lite-client"), None])
+def test_an_unreadable_controller_may_have_the_stake(ton: MyTonCore, monkeypatch, answer):
+    """Random story 1284: the elector's list was old and the one read of C1 failed right after its stake; C2 borrowed too."""
+    chain, _ = _setup(ton, monkeypatch, c1={"state": 3, "stake_at": NEXT})
+    chain[C2] = answer
+    assert ton.controller_already_staked(NEXT) is True   # the other one answers and has it
+    chain[C1], chain[C2] = answer, dict(GOOD)
+    for _ in range(2):
+        for _ in range(3):
+            with pytest.raises(Exception, match="may already have a stake"):
+                ton.controller_already_staked(NEXT)
+        assert ton.controller_already_staked(NEXT) is False
+        chain[C1] = dict(GOOD)
+        assert ton.controller_already_staked(NEXT) is False   # an answer starts the count again
+        chain[C1] = answer
 
 
 def test_nobody_borrows_after_a_stake_whatever_the_electors_list_says():

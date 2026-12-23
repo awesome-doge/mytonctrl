@@ -2709,14 +2709,22 @@ class MyTonCore:
 		A node stakes once per election. The elector's list can be old and the election's key can be lost; without this
 		look at the controllers the other one would then borrow too, for a stake the elector sends back.
 		"""
+		unread = None
 		for addr in self.local.db.get("using_controllers", list()):
 			try:
 				data = self.GetControllerData(addr)
-			except Exception:   # controller_to_stake decides what an unreadable controller means
+				if data is None:
+					raise Exception("no answer")
+			except Exception as e:
+				unread = f"controller {addr} could not be read ({e})"
 				continue
-			if data is not None and data["state"] in (2, 3) and data["stake_at"] == start_work_time:
+			if data["state"] in (2, 3) and data["stake_at"] == start_work_time:
 				self.local.add_log(f"controller {addr} already has a stake for {start_work_time}", "info")
 				return True
+		if unread is None:
+			self.answered("staked")
+		elif self.wait_for_answer("staked"):   # it may be the one with the stake
+			raise Exception(f"{unread}; it may already have a stake for {start_work_time}")
 		return False
 
 	def controller_with_open_loan(self) -> str | None:
