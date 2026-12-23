@@ -104,7 +104,7 @@ def test_over_the_limit_the_other_one_gets_half(ton: MyTonCore, monkeypatch):
     assert _loan(ton) == 1998000 and _loan(ton, who=C2) == 1998000
 
 
-@pytest.mark.parametrize("kw", [{"other": {"approved": 0}}, {"other": {"halted": -1}}, {"other": {"state": 3, "borrowed_amount": 1}}, {"other": {"state": 5}},
+@pytest.mark.parametrize("kw", [{"other": {"approved": 0}}, {"other": {"halted": -1}}, {"other": {"state": 3, "borrowed_amount": 1}}, {"other": {"state": 5}}, {"other": {"state": 0, "borrowed_amount": 1}},
                                 {"others": 1000}, {"stop": (C2,)}, {"using": (C1,)}, {"two": False}])
 def test_everything_is_borrowed_when_the_other_one_lends_or_cannot(ton: MyTonCore, monkeypatch, kw):
     _node(ton, monkeypatch, **kw)

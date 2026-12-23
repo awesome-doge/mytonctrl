@@ -2643,12 +2643,16 @@ class MyTonCore:
 	def why_controller_cannot_borrow(self, controller_addr: str, part: bool = False) -> str | None:
 		"""The reason, or None if it can, already has a loan, or the pool offers nothing to anyone. `part`: min_loan is enough."""
 		data = self.GetControllerData(controller_addr)
-		if data is None or data["borrowed_amount"] > 0:
+		if data is None:
 			return None
-		if data["halted"] != 0:
-			return "halted"
+		# These two before the loan: an insolvent controller always still owes one, and a halted one cannot give its back.
+		# A loan of this validator set never gets here (controller_with_open_loan).
 		if data["state"] == 5:
 			return "insolvent"
+		if data["halted"] != 0:
+			return "halted"
+		if data["borrowed_amount"] > 0:
+			return None
 		if data["state"] != 0:
 			return None   # a request or a stake is under way
 		if data["approved"] != -1:

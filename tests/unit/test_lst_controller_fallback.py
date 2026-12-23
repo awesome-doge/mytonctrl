@@ -68,7 +68,8 @@ def test_a_working_first_controller_is_kept(ton: MyTonCore, monkeypatch):
     assert ton.controller_able_to_borrow(C1) == C1 and seen["logs"] == [] and seen["required"] == [1654000]
 
 
-@pytest.mark.parametrize("c1,own", [({"approved": 0}, {}), ({"halted": -1}, {}), ({}, {C1: 1000})])
+@pytest.mark.parametrize("c1,own", [({"approved": 0}, {}), ({"halted": -1}, {}), ({}, {C1: 1000}),
+                                    ({"state": 5, "borrowed_amount": 1}, {}), ({"state": 3, "halted": -1, "borrowed_amount": 1}, {})])   # controller.func: insolvent always still owes
 def test_a_first_controller_that_cannot_borrow_gives_way(ton: MyTonCore, monkeypatch, c1, own):
     _, seen = _setup(ton, monkeypatch, c1=c1, own=own)
     assert ton.controller_able_to_borrow(C1) == C2
@@ -125,3 +126,9 @@ def test_when_nobody_can_take_the_whole_whoever_can_take_a_part_does(ton: MyTonC
     _setup(ton, monkeypatch, own=own)
     ton.local.db.update(lst_exact_loan=True, lst_two_controllers=planned, lst_loan_reserve=4000 if planned else 0)
     assert ton.controller_able_to_borrow(C1) == want
+
+
+def test_own_funds_exactly_enough_are_enough(ton: MyTonCore, monkeypatch):
+    _setup(ton, monkeypatch)
+    monkeypatch.setattr(ton, "GetControllerRequiredBalanceForLoan", lambda addr, loan, interest: (5 * 10**9, 5 * 10**9))
+    assert ton.why_controller_cannot_borrow(C1) is None
