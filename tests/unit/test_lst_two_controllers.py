@@ -162,6 +162,40 @@ def test_the_loan_goes_out_otherwise(ton: MyTonCore, monkeypatch, kw):
     assert _loan(ton) == 3060000
 
 
+def _other(ton, monkeypatch, touch=True, **data):
+    _node(ton, monkeypatch, two=False, other={"stake_at": 0, "borrowing_time": 900, "borrowed_amount": 2000000 * G, **data})
+    monkeypatch.setattr(ton, "get_config_34", lambda: type("C", (), {"start_work_time": 1000})())
+    ton.local.db.update(lst_pool_touch=touch)
+
+
+@pytest.mark.parametrize("data", [
+    {"state": 3, "stake_at": 999},                 # its validation is over: the host was off when it should have repaid
+    {"state": 0}, {"state": 0, "halted": -1},      # borrowed in an earlier election and never staked
+    {"state": 5}, {"state": 0, "borrowed_amount": 1},
+])
+def test_no_loan_while_the_other_one_is_late(ton: MyTonCore, monkeypatch, data):
+    _other(ton, monkeypatch, **data)
+    with pytest.raises(Exception, match="still owes a loan of an earlier election"):
+        _loan(ton)
+
+
+@pytest.mark.parametrize("data", [
+    {"state": 3, "stake_at": 1000},                # validating now: normal turns of two
+    {"state": 3, "stake_at": 2000, "borrowing_time": 1500}, {"state": 0, "borrowing_time": 1000},   # this election: each borrows half
+    {"state": 0, "borrowed_amount": 0},
+    {"state": 0, "touch": False},
+])
+def test_the_other_one_in_time_does_not_hold_the_loan(ton: MyTonCore, monkeypatch, data):
+    _other(ton, monkeypatch, **data)
+    assert _loan(ton) == 3060000
+
+
+def test_an_unreadable_other_one_does_not_cost_the_election(ton: MyTonCore, monkeypatch):
+    _other(ton, monkeypatch, state=0)
+    monkeypatch.setattr(ton, "GetControllers", lambda: (_ for _ in ()).throw(RuntimeError("no answer")))
+    assert _loan(ton) == 3060000
+
+
 @pytest.mark.parametrize("min_loan,debt,leftover", [(41000, 42000, False), (41000, 40000, True), (960000, 99000, True), (960000, 101000, False)])
 def test_a_debt_is_a_leftover_only_under_both_limits(ton: MyTonCore, monkeypatch, min_loan, debt, leftover):
     _node(ton, monkeypatch, other={"state": 0, "borrowed_amount": debt * G, "borrowing_time": 100})

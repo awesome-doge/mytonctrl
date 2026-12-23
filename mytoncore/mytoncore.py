@@ -2943,6 +2943,29 @@ class MyTonCore:
 		"""
 		return pool["prev_active"] == 0 and pool["prev_borrowed"] > 0
 
+	def other_loan_is_late(self, controller_addr: str) -> str | None:
+		"""Another controller of this host whose loan is from an earlier election and is not validating now.
+
+		Normally the other one is validating with its loan (stake_at is the running set) and repays in a later set, which
+		changes the round. A late one (host off, controller halted) can repay in this set after the round changed: that money
+		then counts twice until the next set, and if we have borrowed meanwhile one large withdrawal can stop the pool.
+		Never raises.
+		"""
+		try:
+			set_start = self.get_config_34().start_work_time
+			for addr in self.GetControllers():
+				if addr == controller_addr:
+					continue
+				data = self.GetControllerData(addr)
+				if data is None or data["borrowed_amount"] <= 0 or data["borrowing_time"] >= set_start:
+					continue
+				if data["state"] == 3 and data["stake_at"] >= set_start:
+					continue
+				return addr
+		except Exception as e:   # never lose an election over this read
+			self.local.add_log(f"other_loan_is_late: could not read the other controller ({e})", "error")
+		return None
+
 	def exact_loan(self, offer: int, min_loan: int, controller_addr: str | None = None) -> int | None:
 		"""Whole GRAM to request as both min and max, from the pool's offer (loan + interest, nano); None = keep the usual request."""
 		try:
@@ -2954,6 +2977,10 @@ class MyTonCore:
 		if self.lst_setting_on("lst_pool_touch") and self.repaid_round_still_counts(pool):
 			raise Exception("CreateLoanRequest error: the round before is repaid but only leaves the pool at the next validator set; "
 				"until then the pool counts its money twice and would accept withdrawals it cannot pay. No loan before that")
+		late = self.other_loan_is_late(controller_addr) if controller_addr is not None and self.lst_setting_on("lst_pool_touch") else None
+		if late is not None:
+			raise Exception(f"CreateLoanRequest error: {late} still owes a loan of an earlier election; repaid after a new loan, "
+				"its money would count twice in the pool. No loan before it is repaid and the validator set has changed")
 		rate = pool["interest_rate"]
 		nano = offer * 16777216 // (16777216 + rate)   # the pool returns loan + floor(loan * rate / 2^24)
 		if nano + nano * rate // 16777216 < offer:
