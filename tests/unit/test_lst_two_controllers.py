@@ -125,7 +125,9 @@ def test_a_reserve_that_is_not_a_whole_number_is_none(ton: MyTonCore, value):
     assert ton.loan_reserve() == 0
 
 
-def test_a_failure_after_the_plan_really_asks_for_the_pools_offer(ton: MyTonCore, monkeypatch):
-    logs, _ = _node(ton, monkeypatch, total=2000000)   # the plan would be 1,995,990
-    monkeypatch.setattr(ton, "GetControllerRequiredBalanceForLoan", lambda *a: (_ for _ in ()).throw(RuntimeError("lite-client")))
-    assert _loan(ton, offer=2000000) == 2000000 and any("asking for the pool's offer" in text for _, text in logs)
+def test_own_funds_that_cannot_be_read_leave_the_plan_as_it_is(ton: MyTonCore, monkeypatch):
+    """Not the pool's offer: that would take the other controller's half and leave it too little to borrow."""
+    logs, _ = _node(ton, monkeypatch)
+    ok = ton.GetControllerRequiredBalanceForLoan
+    monkeypatch.setattr(ton, "GetControllerRequiredBalanceForLoan", lambda addr, *a: ok(addr, *a) if addr == C2 else (_ for _ in ()).throw(RuntimeError("lite-client")))
+    assert _loan(ton) == 1998000 and any("asking for the plan" in text for _, text in logs)

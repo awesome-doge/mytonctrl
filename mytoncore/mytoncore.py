@@ -2634,17 +2634,17 @@ class MyTonCore:
 				return controllerAddr
 		raise Exception("Validator controller not found or not ready")
 
+	# A debt under this is what is left of an old loan, never a loan to stake: elections take far more (keep min_loan above it). After a write-off
+	# (return_available_funds) and a top-up the controller sends it back, the pool refuses it, and the bounce sets
+	# borrowing_time to now, so by its time alone it would look like a loan of this validator set, at every set.
+	LST_LEFTOVER_GRAM = 100000
+
 	# ---- fork (LSP v2): the other controller when the first one cannot borrow -----------------------
 	# GetController always gives the first controller that is ready. If that one is not approved or has
 	# too little of its own, every election ends in the same error and the whole pool stays idle, while
 	# the other controller could borrow. Only what is known for certain before anything is sent counts
 	# here; a request that was sent and timed out never does, since its loan may still arrive and two
 	# controllers would then hold loans for one election.
-	# A loan under this can never be staked (config 17 asks for 300,000): it is what is left of an old one. After a write-off
-	# (return_available_funds) and a top-up the controller sends it back, the pool refuses it, and the bounce sets
-	# borrowing_time to now, so by its time alone it would look like a loan of this validator set, at every set.
-	LST_LEFTOVER_GRAM = 100000
-
 	def controller_to_stake(self) -> str:
 		"""GetController's choice, or with `lst_controller_fallback` on whoever holds a loan of this set, else whoever can borrow.
 
@@ -2698,13 +2698,14 @@ class MyTonCore:
 		again: the loan of the other one would stay unstaked for the whole election, or both would borrow.
 		"""
 		set_start = self.get_config_34().start_work_time
+		holders = []
 		for addr in self.local.db.get("using_controllers", list()):
 			data = self.GetControllerData(addr)
 			if data is None:
 				continue
 			if data["state"] == 1 or (data["state"] in (0, 2) and data["borrowed_amount"] >= self.LST_LEFTOVER_GRAM * 10**9 and data["borrowing_time"] >= set_start):
-				return addr
-		return None
+				holders.append((data["halted"] != 0 or data["approved"] != -1, addr))
+		return min(holders, key=lambda h: h[0])[1] if holders else None   # two only after a refused repayment: the one that can stake
 
 	def controller_able_to_borrow(self, controller_addr: str) -> str:
 		"""`controller_addr`, or with `lst_controller_fallback` on the other one if only that one can borrow. Never raises."""
@@ -2954,14 +2955,16 @@ class MyTonCore:
 				split = (two and total // gram - owed > pool_max
 					and self.other_controller_should_get_half(controller_addr, (total // gram + 1) // 2))
 				planned = self.loan_plan(loan, balance, total // gram, owed, pool_max, reserve, self.LST_LOAN_CUSHION_GRAM, split, min_loan)
-				if controller_addr is not None:   # own funds for part of it only: ask for that part, the contract would refuse the whole
-					max_interest = int(self.local.db.get("max_interest_percent", 1.5) / 100 * 16777216)
-					need, own = self.GetControllerRequiredBalanceForLoan(controller_addr, planned, max_interest)
-					if need > own and max_interest > 0:
-						planned -= (need - own) * 16777216 // max_interest // gram + 1
 			except Exception as e:   # never lose an election over these reads: the exact loan as without the two settings
-				planned = None
 				self.local.add_log(f"exact_loan: could not plan the loan ({e}); asking for the pool's offer", "error")
+		if planned is not None and controller_addr is not None:   # own funds for part of it only: ask for that part, the contract would refuse the whole
+			try:
+				max_interest = int(self.local.db.get("max_interest_percent", 1.5) / 100 * 16777216)
+				need, own = self.GetControllerRequiredBalanceForLoan(controller_addr, planned, max_interest)
+				if need > own and max_interest > 0:
+					planned -= (need - own) * 16777216 // max_interest // 10**9 + 1
+			except Exception as e:   # the plan stands: the pool's offer would take the other controller's half
+				self.local.add_log(f"exact_loan: own funds of {controller_addr} could not be read ({e}); asking for the plan", "error")
 		if planned is not None:
 			loan = planned
 		elif queued:

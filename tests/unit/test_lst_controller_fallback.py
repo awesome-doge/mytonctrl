@@ -156,3 +156,12 @@ def test_an_unreadable_controller_switches_to_nobody(ton: MyTonCore, monkeypatch
     data, _ = _setup(ton, monkeypatch, c1={"approved": 0})
     data[C2] = RuntimeError("lite-client")
     assert ton.controller_to_stake() == C1
+
+
+@pytest.mark.parametrize("c1", [{"halted": -1}, {"approved": 0}])
+def test_of_two_holders_the_one_that_can_stake_goes_on(ton: MyTonCore, monkeypatch, c1):
+    held = {"borrowed_amount": LOAN, "borrowing_time": SET_START + 100}
+    _setup(ton, monkeypatch, c1={**held, **c1}, c2=held)
+    assert ton.controller_to_stake() == C2
+    _setup(ton, monkeypatch, c1=held, c2=held)
+    assert ton.controller_to_stake() == C1
