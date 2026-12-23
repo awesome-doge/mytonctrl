@@ -2663,12 +2663,11 @@ class MyTonCore:
 		try:
 			if self.lst_setting_on("lst_controller_fallback"):
 				holder = self.controller_with_open_loan()
-				self.unread_holders = 0
+				self.answered("holder")
 				if holder is not None:
 					return holder
 		except Exception as e:   # not known who holds a loan: do not switch to anyone
-			self.unread_holders = getattr(self, "unread_holders", 0) + 1
-			if self.unread_holders <= self.LST_UNREAD_LOOPS:   # a loan may be open: look again next loop, but never lose an election to a getter that does not answer
+			if self.wait_for_answer("holder"):   # a loan may be open
 				raise
 			self.local.add_log(f"controller_to_stake error: {e}", "error")
 			return self.GetController(mode="stake")
@@ -2968,44 +2967,66 @@ class MyTonCore:
 		"""
 		return pool["prev_active"] == 0 and pool["prev_borrowed"] > 0
 
-	def other_loan_is_late(self, controller_addr: str) -> str | None:
-		"""Another controller of this host whose loan is from an earlier election and is not validating now.
+	def loans_that_can_come_back(self, pool: dict) -> int:
+		"""How many of the pool's open loans could be repaid in this validator set, or are being repaid right now.
 
-		Normally the other one is validating with its loan (stake_at is the running set) and repays in a later set, which
-		changes the round. A late one (host off, controller halted) can repay in this set after the round changed: that money
-		then counts twice until the next set, and if we have borrowed meanwhile one large withdrawal can stop the pool.
-		Never raises.
+		Such a repayment lands in a round that has already changed: its money then counts twice until the next set, and if
+		it has been lent again one large withdrawal can stop the pool. So every loan the pool has out must be one that
+		cannot come back in this set: borrowed in this set, or validating now. A controller that has just repaid no longer
+		owes anything while the money is still on its way, so the pool is asked first and its count decides.
 		"""
-		try:
-			set_start = self.get_config_34().start_work_time
-			for addr in self.GetControllers():
-				if addr == controller_addr:
-					continue
-				data = self.GetControllerData(addr)
-				if data is None or data["borrowed_amount"] <= 0 or data["borrowing_time"] >= set_start:
-					continue
-				if data["state"] == 3 and data["stake_at"] >= set_start:
-					continue
-				return addr
-		except Exception as e:   # never lose an election over this read
-			self.local.add_log(f"other_loan_is_late: could not read the other controller ({e})", "error")
-		return None
+		out = pool["prev_active"] + pool["cur_active"]
+		if out == 0:
+			return 0
+		set_start, previous_start = self.get_config_34().start_work_time, self.get_config_32().start_work_time
+		stay = 0
+		for addr in self.GetControllers():
+			data = self.GetControllerData(addr)
+			if data is None:
+				raise Exception(f"controller {addr} could not be read")
+			# stake_at is the planned start of the set, set_start the real one, later if the election ended late
+			if data["borrowed_amount"] >= self.leftover_limit() and (
+					data["borrowing_time"] >= set_start or (data["state"] == 3 and data["stake_at"] > previous_start)):
+				stay += 1
+		return max(0, out - stay)
+
+	def wait_for_answer(self, what: str) -> bool:
+		"""True for the first LST_UNREAD_LOOPS failed loops in a row: look again next loop, but never lose an election to a getter that does not answer."""
+		now = time.time()
+		count, last = self.__dict__.setdefault("unread", {}).get(what, (0, 0))
+		count = count + 1 if now - last < 3600 else 1   # the elections are hours apart: each one starts anew
+		self.unread[what] = (count, now)
+		return count <= self.LST_UNREAD_LOOPS
+
+	def answered(self, what: str) -> None:
+		self.__dict__.setdefault("unread", {}).pop(what, None)
 
 	def exact_loan(self, offer: int, min_loan: int, controller_addr: str | None = None) -> int | None:
 		"""Whole GRAM to request as both min and max, from the pool's offer (loan + interest, nano); None = keep the usual request."""
 		try:
 			pool = self.get_liquid_pool_storage()
 		except Exception as e:
+			if self.lst_setting_on("lst_pool_touch") and self.wait_for_answer("pool"):
+				raise
 			# never lose an election over this read: the usual request is what the node always sent
 			self.local.add_log(f"CreateLoanRequest: lst_exact_loan is on but the pool could not be read ({e}); sending the usual request", "error")
 			return None
-		if self.lst_setting_on("lst_pool_touch") and self.repaid_round_still_counts(pool):
-			raise Exception("CreateLoanRequest error: the round before is repaid but only leaves the pool at the next validator set; "
-				"until then the pool counts its money twice and would accept withdrawals it cannot pay. No loan before that")
-		late = self.other_loan_is_late(controller_addr) if controller_addr is not None and self.lst_setting_on("lst_pool_touch") else None
-		if late is not None:
-			raise Exception(f"CreateLoanRequest error: {late} still owes a loan of an earlier election; repaid after a new loan, "
-				"its money would count twice in the pool. No loan before it is repaid and the validator set has changed")
+		self.answered("pool")
+		if self.lst_setting_on("lst_pool_touch"):
+			if self.repaid_round_still_counts(pool):
+				raise Exception("CreateLoanRequest error: the round before is repaid but only leaves the pool at the next validator set; "
+					"until then the pool counts its money twice and would accept withdrawals it cannot pay. No loan before that")
+			try:
+				back = self.loans_that_can_come_back(pool)
+				self.answered("loans")
+			except Exception as e:
+				if self.wait_for_answer("loans"):
+					raise
+				self.local.add_log(f"CreateLoanRequest: could not see whose loans the pool has out ({e}); borrowing without that check", "error")
+				back = 0
+			if back > 0:
+				raise Exception(f"CreateLoanRequest error: {back} of the pool's loans is late or being repaid right now; after a new loan its money "
+					"would count twice in the pool. No loan before it is repaid")
 		rate = pool["interest_rate"]
 		nano = offer * 16777216 // (16777216 + rate)   # the pool returns loan + floor(loan * rate / 2^24)
 		if nano + nano * rate // 16777216 < offer:

@@ -43,7 +43,7 @@ def test_a_half_under_min_loan_is_not_split():
 def _node(ton: MyTonCore, monkeypatch, total=4000000, balance=None, other=None, own=10000, others=None, two=True, reserve=4000, queued=0, stop=(), using=(C1, C2)):
     logs, reads = [], []
     ton.local.db.update(lst_two_controllers=two, lst_loan_reserve=reserve, max_interest_percent=0.17, max_loan=3060000, stop_controllers_list=list(stop), using_controllers=list(using))
-    monkeypatch.setattr(ton, "get_liquid_pool_storage", lambda: {"prev_active": 1, "prev_borrowed": 0, "interest_rate": 0, "requested_for_withdrawal": queued * G, "total_balance": total * G, "supply": total * G, "max_loan_per_validator": 3060000 * G})
+    monkeypatch.setattr(ton, "get_liquid_pool_storage", lambda: {"prev_active": 0, "cur_active": 0, "prev_borrowed": 0, "interest_rate": 0, "requested_for_withdrawal": queued * G, "total_balance": total * G, "supply": total * G, "max_loan_per_validator": 3060000 * G})
     monkeypatch.setattr(ton, "GetLiquidPoolAddr", lambda: "EQpool")
 
     def account(addr):
@@ -153,7 +153,6 @@ def test_no_loan_while_the_repaid_round_still_counts(ton: MyTonCore, monkeypatch
 
 
 @pytest.mark.parametrize("kw", [
-    {"active": 1},                 # the other one still has its loan: normal turns of two
     {"borrowed": 0},               # nothing was lent in that round: normal turns of one
     {"touch": False},              # nothing would change the round for it: the loan request has to
 ])
@@ -162,38 +161,86 @@ def test_the_loan_goes_out_otherwise(ton: MyTonCore, monkeypatch, kw):
     assert _loan(ton) == 3060000
 
 
-def _other(ton, monkeypatch, touch=True, **data):
-    _node(ton, monkeypatch, two=False, other={"stake_at": 0, "borrowing_time": 900, "borrowed_amount": 2000000 * G, **data})
-    monkeypatch.setattr(ton, "get_config_34", lambda: type("C", (), {"start_work_time": 1000})())
+def _loans(ton, monkeypatch, c1=None, c2=None, prev=0, cur=0, touch=True):
+    """Set 1000 runs, set 500 ran before it; C1 asks for a loan."""
+    _node(ton, monkeypatch, two=False)
+    pool = {**ton.get_liquid_pool_storage(), "prev_active": prev, "cur_active": cur, "prev_borrowed": prev * 2000000 * G}
+    monkeypatch.setattr(ton, "get_liquid_pool_storage", lambda: pool)
+    old = {"stake_at": 0, "borrowing_time": 0}
+    data = {C1: {**REST, **old, **(c1 or {})}, C2: {**REST, **old, **(c2 or {})}}
+
+    def read(addr):
+        if isinstance(data[addr], Exception):
+            raise data[addr]
+        return data[addr]
+    monkeypatch.setattr(ton, "GetControllerData", read)
+    monkeypatch.setattr(ton, "get_config_34", lambda *a: type("C", (), {"start_work_time": 1000})())
+    monkeypatch.setattr(ton, "get_config_32", lambda *a: type("C", (), {"start_work_time": 500})())
     ton.local.db.update(lst_pool_touch=touch)
+    return data
 
 
-@pytest.mark.parametrize("data", [
-    {"state": 3, "stake_at": 999},                 # its validation is over: the host was off when it should have repaid
-    {"state": 0}, {"state": 0, "halted": -1},      # borrowed in an earlier election and never staked
-    {"state": 5}, {"state": 0, "borrowed_amount": 1},
+OWES = {"borrowed_amount": 2000000 * G, "borrowing_time": 900}
+
+
+@pytest.mark.parametrize("c1,c2,prev,cur", [
+    (None, {**OWES, "state": 3, "stake_at": 500}, 1, 0),        # its validation is over: the host was off when it should have repaid
+    (None, {**OWES, "state": 0}, 1, 0), (None, {**OWES, "state": 0, "halted": -1}, 1, 0),   # never staked
+    (None, {**OWES, "state": 0, "stake_at": 1500}, 1, 0),       # its stake was sent back
+    (None, {**OWES, "state": 2, "stake_at": 1000}, 1, 0), (None, {**OWES, "state": 4, "stake_at": 1000}, 1, 0), (None, {**OWES, "state": 5, "stake_at": 1000}, 1, 0),
+    (None, None, 1, 0), (None, None, 0, 1),                     # nobody owes it any more: the repayment is on its way (review of 5cf14f4)
+    (None, {**OWES, "state": 3, "stake_at": 1000}, 1, 1),       # one validates, the other's repayment is on its way
+    (None, {**OWES, "state": 3, "stake_at": 1000, "borrowed_amount": 1}, 1, 0),   # a leftover is not the pool's loan
 ])
-def test_no_loan_while_the_other_one_is_late(ton: MyTonCore, monkeypatch, data):
-    _other(ton, monkeypatch, **data)
-    with pytest.raises(Exception, match="still owes a loan of an earlier election"):
+@pytest.mark.parametrize("lists", [{}, {"using_controllers": [C1]}, {"stop_controllers_list": [C2]}])
+def test_no_loan_while_another_one_can_come_back_in_this_set(ton: MyTonCore, monkeypatch, c1, c2, prev, cur, lists):
+    _loans(ton, monkeypatch, c1, c2, prev, cur)
+    ton.local.db.update(lists)
+    with pytest.raises(Exception, match="late or being repaid right now"):
         _loan(ton)
 
 
-@pytest.mark.parametrize("data", [
-    {"state": 3, "stake_at": 1000},                # validating now: normal turns of two
-    {"state": 3, "stake_at": 2000, "borrowing_time": 1500}, {"state": 0, "borrowing_time": 1000},   # this election: each borrows half
-    {"state": 0, "borrowed_amount": 0},
-    {"state": 0, "touch": False},
+@pytest.mark.parametrize("c2,prev,cur", [
+    (None, 0, 0),
+    ({**OWES, "state": 3, "stake_at": 1000}, 1, 0), ({**OWES, "state": 3, "stake_at": 1000}, 0, 1),   # validating: normal turns of two
+    ({**OWES, "state": 3, "stake_at": 940}, 1, 0),                                                     # the same after an election that ended late
+    ({**OWES, "state": 0, "borrowing_time": 1000}, 0, 1), ({**OWES, "state": 3, "borrowing_time": 1200, "stake_at": 1500}, 0, 1),   # borrowed in this set
+    ({**OWES, "state": 5}, 0, 0),                               # written off by the governance: the pool has nothing out, nothing can come back
 ])
-def test_the_other_one_in_time_does_not_hold_the_loan(ton: MyTonCore, monkeypatch, data):
-    _other(ton, monkeypatch, **data)
+def test_a_loan_that_cannot_come_back_in_this_set_holds_nothing(ton: MyTonCore, monkeypatch, c2, prev, cur):
+    _loans(ton, monkeypatch, None, c2, prev, cur)
     assert _loan(ton) == 3060000
 
 
-def test_an_unreadable_other_one_does_not_cost_the_election(ton: MyTonCore, monkeypatch):
-    _other(ton, monkeypatch, state=0)
-    monkeypatch.setattr(ton, "GetControllers", lambda: (_ for _ in ()).throw(RuntimeError("no answer")))
+def test_without_the_pool_touch_nothing_is_held(ton: MyTonCore, monkeypatch):
+    _loans(ton, monkeypatch, None, None, 1, 0, touch=False)
     assert _loan(ton) == 3060000
+
+
+@pytest.mark.parametrize("answer", [None, RuntimeError("lite-client")])
+def test_an_unreadable_controller_holds_the_loan_for_three_loops_only(ton: MyTonCore, monkeypatch, answer):
+    data = _loans(ton, monkeypatch, None, None, 1, 0)
+    data[C2] = answer
+    clock = [10000.0]
+    monkeypatch.setattr("mytoncore.mytoncore.time.time", lambda: clock[0])
+    for election in range(2):   # hours apart: each election starts anew
+        for _ in range(3):
+            with pytest.raises(Exception):
+                _loan(ton)
+            clock[0] += 600
+        assert _loan(ton) == 3060000
+        clock[0] += 600
+        assert _loan(ton) == 3060000
+        clock[0] += 30000
+
+
+def test_an_unreadable_pool_holds_the_loan_for_three_loops_only(ton: MyTonCore, monkeypatch):
+    _loans(ton, monkeypatch)
+    monkeypatch.setattr(ton, "get_liquid_pool_storage", lambda: (_ for _ in ()).throw(RuntimeError("no answer")))
+    for _ in range(3):
+        with pytest.raises(RuntimeError):
+            _loan(ton)
+    assert _loan(ton) is None   # the usual request, as before
 
 
 @pytest.mark.parametrize("min_loan,debt,leftover", [(41000, 42000, False), (41000, 40000, True), (960000, 99000, True), (960000, 101000, False)])
