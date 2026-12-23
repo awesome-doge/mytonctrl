@@ -2639,6 +2639,10 @@ class MyTonCore:
 	# borrowing_time to now, so by its time alone it would look like a loan of this validator set, at every set.
 	LST_LEFTOVER_GRAM = 100000
 
+	def leftover_limit(self) -> int:
+		"""In nano. Not above min_loan: with a small min_loan a real loan must not pass for a leftover (two loans)."""
+		return min(self.LST_LEFTOVER_GRAM, self.local.db.get("min_loan", 41000)) * 10**9
+
 	# ---- fork (LSP v2): the other controller when the first one cannot borrow -----------------------
 	# GetController always gives the first controller that is ready. If that one is not approved or has
 	# too little of its own, every election ends in the same error and the whole pool stays idle, while
@@ -2674,7 +2678,7 @@ class MyTonCore:
 			return "halted"
 		if data["state"] != 0:
 			return None   # a request or a stake is under way
-		if 0 < data["borrowed_amount"] < self.LST_LEFTOVER_GRAM * 10**9:
+		if 0 < data["borrowed_amount"] < self.leftover_limit():
 			return f"still owes {data['borrowed_amount'] / 10**9:.0f}, too little to stake and in the way of a new loan"
 		if data["borrowed_amount"] > 0:
 			return None
@@ -2703,7 +2707,7 @@ class MyTonCore:
 			data = self.GetControllerData(addr)
 			if data is None:
 				continue
-			if data["state"] == 1 or (data["state"] in (0, 2) and data["borrowed_amount"] >= self.LST_LEFTOVER_GRAM * 10**9 and data["borrowing_time"] >= set_start):
+			if data["state"] == 1 or (data["state"] in (0, 2) and data["borrowed_amount"] >= self.leftover_limit() and data["borrowing_time"] >= set_start):
 				holders.append((data["halted"] != 0 or data["approved"] != -1, addr))
 		return min(holders, key=lambda h: h[0])[1] if holders else None   # two only after a refused repayment: the one that can stake
 
@@ -2927,6 +2931,29 @@ class MyTonCore:
 			self.local.add_log(f"lst_loan_reserve has an unexpected value {value!r}; treated as 0", "warning")
 		return 0
 
+	def repaid_round_still_counts(self, pool: dict) -> bool:
+		"""Whether a loan taken now could let one large withdrawal stop the pool at its next change of round.
+
+		When the pool accepts a queued withdrawal it adds the previous round's `borrowed` to its balance. If that round
+		is already repaid, its money is counted twice; once it is lent again the pool can owe more than it has, and then
+		even repayments bounce. Normally the last repayment changes the round. It does not if the round already changed
+		in this validator set: after a controller was halted, insolvent or late. Storage does not say in which set the
+		round changed; lst_pool_touch keeps that. Not known yet (its first look comes at the end of this loop, with a
+		touch): yes, and the next loop knows. Never raises.
+		"""
+		if pool["prev_active"] > 0 or pool["prev_borrowed"] == 0:
+			return False
+		try:
+			set_start = self.get_config_34().start_work_time
+			state = self.local.db.get("lst_pool_touch_state")
+			if not isinstance(state, dict) or state.get("set") != set_start:
+				return True
+			# unchanged since the first look and no touch sent yet: the loan request itself changes the round
+			return str(pool["saved_validator_set_hash"]) != state.get("base") or state.get("attempts") != 0
+		except Exception as e:
+			self.local.add_log(f"repaid_round_still_counts: {e}; lending as usual", "error")
+			return False
+
 	def exact_loan(self, offer: int, min_loan: int, controller_addr: str | None = None) -> int | None:
 		"""Whole GRAM to request as both min and max, from the pool's offer (loan + interest, nano); None = keep the usual request."""
 		try:
@@ -2935,6 +2962,9 @@ class MyTonCore:
 			# never lose an election over this read: the usual request is what the node always sent
 			self.local.add_log(f"CreateLoanRequest: lst_exact_loan is on but the pool could not be read ({e}); sending the usual request", "error")
 			return None
+		if self.lst_setting_on("lst_pool_touch") and self.loan_reserve() > 0 and self.repaid_round_still_counts(pool):
+			raise Exception("CreateLoanRequest error: the round before is repaid but only leaves the pool at the next validator set; "
+				"until then the pool counts its money twice and would accept withdrawals it cannot pay. No loan before that")
 		rate = pool["interest_rate"]
 		nano = offer * 16777216 // (16777216 + rate)   # the pool returns loan + floor(loan * rate / 2^24)
 		if nano + nano * rate // 16777216 < offer:

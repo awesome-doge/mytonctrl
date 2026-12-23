@@ -43,7 +43,7 @@ def test_a_half_under_min_loan_is_not_split():
 def _node(ton: MyTonCore, monkeypatch, total=4000000, balance=None, other=None, own=10000, others=None, two=True, reserve=4000, queued=0, stop=(), using=(C1, C2)):
     logs, reads = [], []
     ton.local.db.update(lst_two_controllers=two, lst_loan_reserve=reserve, max_interest_percent=0.17, max_loan=3060000, stop_controllers_list=list(stop), using_controllers=list(using))
-    monkeypatch.setattr(ton, "get_liquid_pool_storage", lambda: {"interest_rate": 0, "requested_for_withdrawal": queued * G, "total_balance": total * G, "supply": total * G, "max_loan_per_validator": 3060000 * G})
+    monkeypatch.setattr(ton, "get_liquid_pool_storage", lambda: {"prev_active": 1, "prev_borrowed": 0, "interest_rate": 0, "requested_for_withdrawal": queued * G, "total_balance": total * G, "supply": total * G, "max_loan_per_validator": 3060000 * G})
     monkeypatch.setattr(ton, "GetLiquidPoolAddr", lambda: "EQpool")
 
     def account(addr):
@@ -131,3 +131,62 @@ def test_own_funds_that_cannot_be_read_leave_the_plan_as_it_is(ton: MyTonCore, m
     ok = ton.GetControllerRequiredBalanceForLoan
     monkeypatch.setattr(ton, "GetControllerRequiredBalanceForLoan", lambda addr, *a: ok(addr, *a) if addr == C2 else (_ for _ in ()).throw(RuntimeError("lite-client")))
     assert _loan(ton) == 1998000 and any("asking for the plan" in text for _, text in logs)
+
+
+# ---- no loan while a repaid round still counts (random stories 2504, 1506 and 2418 of 2026-12-23: the pool stopped) ------------
+
+SET = 1798361517
+
+
+def _round(ton, monkeypatch, *, active=0, borrowed=2000000, hash_="new", state={"set": SET, "base": "old", "attempts": 0}, touch=True, set_=SET, **kw):
+    logs, _ = _node(ton, monkeypatch, two=False, **kw)
+    pool = {**ton.get_liquid_pool_storage(), "prev_active": active, "prev_borrowed": borrowed * G, "saved_validator_set_hash": hash_}
+    monkeypatch.setattr(ton, "get_liquid_pool_storage", lambda: pool)
+
+    def config():
+        if isinstance(set_, Exception):
+            raise set_
+        return type("C", (), {"start_work_time": set_})()
+    monkeypatch.setattr(ton, "get_config_34", config)
+    ton.local.db.update(lst_pool_touch=touch, lst_pool_touch_state=state)
+    return logs
+
+
+@pytest.mark.parametrize("kw", [
+    {},                                                               # the round changed in this set, then the last loan came back
+    {"hash_": "old", "state": {"set": SET, "base": "old", "attempts": 1}},   # it changed before the node's first look: the touch did nothing
+    {"state": {"set": SET - 65536, "base": "old", "attempts": 0}},    # first loop of a set: the look comes at its end
+    {"state": None}, {"state": "x"},
+])
+def test_no_loan_while_the_repaid_round_still_counts(ton: MyTonCore, monkeypatch, kw):
+    _round(ton, monkeypatch, **kw)
+    with pytest.raises(Exception, match="counts its money twice"):
+        _loan(ton)
+
+
+@pytest.mark.parametrize("kw", [
+    {"active": 1},                                                    # the other one still has its loan: normal turns of two
+    {"borrowed": 0},                                                  # nothing was lent in that round
+    {"hash_": "old"},                                                 # the loan request itself changes the round
+])
+def test_the_loan_goes_out_in_every_normal_state(ton: MyTonCore, monkeypatch, kw):
+    _round(ton, monkeypatch, **kw)
+    assert _loan(ton) == 3060000
+
+
+@pytest.mark.parametrize("kw", [{"touch": False}, {"reserve": 0}])
+def test_the_guard_needs_the_touch_and_the_reserve(ton: MyTonCore, monkeypatch, kw):
+    _round(ton, monkeypatch, **kw)
+    assert _loan(ton) == 3060000
+
+
+def test_an_unreadable_validator_set_does_not_cost_the_loan(ton: MyTonCore, monkeypatch):
+    logs = _round(ton, monkeypatch, set_=Exception("lite-client"))
+    assert _loan(ton) == 3060000 and any("lending as usual" in text for _, text in logs)
+
+
+def test_the_leftover_limit_is_never_above_min_loan(ton: MyTonCore):
+    ton.local.db["min_loan"] = 41000
+    assert ton.leftover_limit() == 41000 * G
+    ton.local.db["min_loan"] = 960000
+    assert ton.leftover_limit() == 100000 * G
