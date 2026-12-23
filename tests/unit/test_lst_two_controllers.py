@@ -212,6 +212,12 @@ def test_a_loan_that_cannot_come_back_in_this_set_holds_nothing(ton: MyTonCore, 
     assert _loan(ton) == 3060000
 
 
+def test_a_stopped_controller_that_still_validates_holds_nothing(ton: MyTonCore, monkeypatch):
+    _loans(ton, monkeypatch, None, {**OWES, "state": 3, "stake_at": 1000}, 1, 0)
+    ton.local.db.update(using_controllers=[C1], stop_controllers_list=[C2])
+    assert _loan(ton) == 3060000
+
+
 def test_without_the_pool_touch_nothing_is_held(ton: MyTonCore, monkeypatch):
     _loans(ton, monkeypatch, None, None, 1, 0, touch=False)
     assert _loan(ton) == 3060000
