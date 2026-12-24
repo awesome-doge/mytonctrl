@@ -3001,9 +3001,10 @@ class MyTonCore:
 	def wait_for_answer(self, what: str) -> bool:
 		"""True for the first LST_UNREAD_LOOPS failed loops in a row: look again next loop, but never lose an election to a getter that does not answer."""
 		now = time.time()
-		count, last = self.__dict__.setdefault("unread", {}).get(what, (0, 0))
+		unread = self.__dict__.setdefault("unread", {})
+		count, last = unread.get(what, (0, 0))
 		count = count + 1 if now - last < 3600 else 1   # the elections are hours apart: each one starts anew
-		self.unread[what] = (count, now)
+		unread[what] = (count, now)
 		return count <= self.LST_UNREAD_LOOPS
 
 	def answered(self, what: str) -> None:
@@ -3052,7 +3053,7 @@ class MyTonCore:
 				if balance <= 0:
 					raise Exception("the pool's balance could not be read")
 				pool_max = min(pool["max_loan_per_validator"] // gram, int(self.local.db.get("max_loan", 43000)))   # what one controller can really get
-				split = (two and total // gram - owed > pool_max
+				split = (two and controller_addr is not None and total // gram - owed > pool_max
 					and self.other_controller_should_get_half(controller_addr, (total // gram + 1) // 2))
 				planned = self.loan_plan(loan, balance, total // gram, owed, pool_max, reserve, self.LST_LOAN_CUSHION_GRAM, split, min_loan)
 			except Exception as e:   # never lose an election over these reads: the exact loan as without the two settings
