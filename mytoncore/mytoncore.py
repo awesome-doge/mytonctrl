@@ -2876,6 +2876,8 @@ class MyTonCore:
 		try:
 			if not self.lst_setting_on("lst_pool_touch"):
 				return
+			if self.__dict__.pop("lst_touch_done_in_this_loop", False):
+				return   # already looked at before the loan, in this same loop: a touch sent then has not reached the pool yet
 			set_start = self.get_config_34().start_work_time
 			pool = self.get_liquid_pool_storage()
 			seen = str(pool["saved_validator_set_hash"])   # as text: a 256-bit number in a JSON file
@@ -2915,6 +2917,12 @@ class MyTonCore:
 			except Exception as e:   # the count in memory still bounds the sends; a full disk must not cost the touch
 				self.local.add_log(f"TouchLiquidPoolAfterSetChange: could not save the count ({e}); sending anyway", "warning")
 			self.SendFile(signed, wallet)
+			# the wallet's seqno moved: the message is on its way to the pool and cannot be lost any more
+			self.local.db["lst_pool_touch_state"] = {**self.local.db["lst_pool_touch_state"], "delivered": True}
+			try:
+				self.local.save()
+			except Exception:
+				pass
 			self.local.add_log(f"TouchLiquidPoolAfterSetChange: touch {attempt} sent in the validator set of {set_start} (pool round {pool['cur_round']})", "info")
 		except Exception as e:
 			self.local.add_log(f"TouchLiquidPoolAfterSetChange error: {e}", "error")
@@ -3010,6 +3018,58 @@ class MyTonCore:
 	def answered(self, what: str) -> None:
 		self.__dict__.setdefault("unread", {}).pop(what, None)
 
+	def loan_request_would_change_the_round(self) -> str | None:
+		"""Why a loan request sent now could be the pool's first message of this validator set, or None if it cannot.
+
+		The pool changes its round inside the first message it gets after a validator-set change, and pays the round's
+		fee and the queued withdrawals there. If that message is a loan request whose loan is what the pool has left, the
+		loan and those payments together are more than the pool holds: the transaction fails after the pool accepted the
+		request, nothing comes back, and the controller waits in "request sent" until the governance multisig frees it
+		(two orders, 48 hours). Replayed on pKTON's chain state, 2027-01-01: with lst_pool_touch on it still happened
+		whenever no touch of this node reached the pool before the election (the node down across the set change, or a
+		pool answer it could not read), because the touch is the last step of the loop and the loan request comes before it.
+		Safe is: the pool cannot change its round (a borrower of the round to close is still out), or it already did:
+		- a controller with a stake saved the hash of this validator set (at its stake or its hash update), and the
+		  pool's hash is the same one (the controller keeps the upper 128 bits);
+		- or this node saw the pool's hash move in this set, or a touch of this set left the wallet in an earlier loop.
+		Raises if the pool or a controller cannot be read: nothing is known then.
+		"""
+		pool = self.get_liquid_pool_storage()
+		if pool["halted"] or pool["prev_active"] > 0:
+			return None   # halted: the pool refuses the request and it bounces; a borrower out: the round cannot change
+		set_start = self.get_config_34().start_work_time
+		for addr in self.GetControllers():
+			data = self.GetControllerData(addr)
+			if data is None:
+				raise Exception(f"controller {addr} could not be read")
+			if data["state"] == 3 and data["validator_set_change_time"] >= set_start:
+				if pool["saved_validator_set_hash"] >> 128 == data["saved_validator_set_hash"]:
+					return None
+				return "the pool still has the validator set before this one"
+		state = self.local.db.get("lst_pool_touch_state")
+		if isinstance(state, dict) and state.get("set") == set_start and isinstance(state.get("base"), str):
+			if str(pool["saved_validator_set_hash"]) != state["base"] or state.get("delivered") is True:
+				return None
+		return "the pool has not been seen to change its round in this validator set"
+
+	def touch_before_loan(self) -> None:
+		"""With lst_pool_touch on: no loan request that could be the message which changes the pool's round.
+
+		The touch goes out now instead (same rules and the same count as at the end of the loop) and the loan is asked
+		in the next loop. Costs at most one loop of the election; raises, so nothing else is sent to the controller."""
+		if not self.lst_setting_on("lst_pool_touch"):
+			return
+		try:
+			why = self.loan_request_would_change_the_round()
+		except Exception as e:
+			raise Exception(f"CreateLoanRequest error: lst_pool_touch is on and the pool's round could not be checked ({e}); no loan request in this loop")
+		if why is None:
+			return
+		self.TouchLiquidPoolAfterSetChange()
+		self.__dict__["lst_touch_done_in_this_loop"] = True   # the loop ends with the same step: not twice
+		raise Exception(f"CreateLoanRequest error: {why}; a loan request now could fail inside the pool and lock the controller. "
+			"The touch comes first, the loan in the next loop")
+
 	def exact_loan(self, offer: int, min_loan: int, controller_addr: str | None = None) -> int | None:
 		"""Whole GRAM to request as both min and max, from the pool's offer (loan + interest, nano); None = keep the usual request."""
 		try:
@@ -3090,6 +3150,7 @@ class MyTonCore:
 		if controllerData["borrowed_amount"] > 0:  # pyright: ignore[reportOptionalSubscript]  # fork: GetControllerData returns None if the getter fails
 			self.local.add_log("CreateLoanRequest warning: past loan found", "warning")
 			return
+		self.touch_before_loan()
 
 		# Проверить наличие средств у ликвидного пула
 		offer = self.calculate_loan_amount(min_loan, max_loan, max_interest)

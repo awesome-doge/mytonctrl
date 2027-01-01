@@ -178,10 +178,10 @@ def test_a_set_change_with_no_change_of_round_gets_one_touch_counted_only_when_i
     calls, signed, sent, _, saves = _loop(ton, monkeypatch, _pool(H1), SET2)          # next set, the pool as it was: touch
     assert len(calls) == 1 and calls[0][0].endswith("contracts/liquid-staking/pool-touch.fif") and calls[0][1].endswith("wallet_001_pool_touch.boc")
     assert signed == [(calls[0][1], POOL, 0.3)] and sent == [calls[0][1] + ".signed"]
-    assert [x["attempts"] for x in saves] == [0, 1], "the first look is recorded, then the attempt, both before the message leaves"
+    assert [(x["attempts"], x.get("delivered")) for x in saves] == [(0, None), (1, None), (1, True)], "the first look, then the attempt, both before the message leaves; then that it left"
     assert _loop(ton, monkeypatch, _pool(H2, prev_active=1), SET2)[2] == []          # the round changed: nothing more
     assert _loop(ton, monkeypatch, _pool(H2, prev_active=0), SET2)[2] == []          # even with no borrower out
-    assert ton.local.db["lst_pool_touch_state"] == {"set": SET2, "base": str(H1), "attempts": 1}
+    assert ton.local.db["lst_pool_touch_state"] == {"set": SET2, "base": str(H1), "attempts": 1, "delivered": True}
 
 
 def test_somebody_else_changed_the_round_before_the_node_looked_nothing_is_sent(ton: MyTonCore, monkeypatch):
