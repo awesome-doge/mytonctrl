@@ -281,8 +281,17 @@ def test_a_controller_in_use_that_stays_unreadable_stops_the_request_for_a_few_l
         with pytest.raises(Exception, match="could not be checked .* no loan request in this loop"):
             ton.CreateLoanRequest(C2)
     assert seen["sent"] == []
-    ton.CreateLoanRequest(C2)                                       # after that the node's own notes decide: here they allow it
-    assert seen["sent"] == ["loan"] and any(level == "error" and "it proves nothing" in text for level, text in seen["logs"])
+    # after that: the note that a touch left is not enough while the controller that could contradict it is silent
+    with pytest.raises(Exception, match="has not moved in this validator set and controller .* cannot be read"):
+        ton.CreateLoanRequest(C2)
+    assert seen["sent"] == ["touch"] and any(level == "error" and "it proves nothing" in text for level, text in seen["logs"])
+    # a hash seen to move in this set is enough without it
+    seen = _setup(ton, monkeypatch, _pool(NEW), c1=RuntimeError("lite-client"), state={"set": SET, "base": str(OLD), "attempts": 1})
+    for _ in range(MyTonCore.LST_UNREAD_LOOPS):
+        with pytest.raises(Exception, match="could not be checked"):
+            ton.CreateLoanRequest(C2)
+    ton.CreateLoanRequest(C2)
+    assert seen["sent"] == ["loan"]
     # the same with no notes: still no loan, the touch goes first. An unreadable controller never opens the way by itself.
     seen = _setup(ton, monkeypatch, _pool(OLD), c1=RuntimeError("lite-client"))
     for _ in range(MyTonCore.LST_UNREAD_LOOPS):

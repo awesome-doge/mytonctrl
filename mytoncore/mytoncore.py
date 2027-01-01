@@ -3047,7 +3047,8 @@ class MyTonCore:
 		- or this node saw the pool's hash move in this set, or a touch of this set left the wallet in an earlier loop.
 		Raises if the pool cannot be read, or config 34 is older than the set already seen: nothing is known then.
 		A controller that cannot be read: one this node does not use is passed over; one it uses stops the request for
-		LST_UNREAD_LOOPS loops and then only counts as no proof (the node's own notes decide), never as proof.
+		LST_UNREAD_LOOPS loops and then only counts as no proof, never as proof; while it stays unread the note that a
+		touch left is not enough either: only a pool hash this node saw move in this validator set lets the request go.
 		Known limit: the note that a touch left says the wallet's next seqno was used, not that the pool changed its
 		round. A touch that failed inside the pool (a pool that already cannot pay its round) leaves the same note, and
 		with no staked controller of this set to contradict it the request goes out and fails the same way. Nothing the
@@ -3061,6 +3062,7 @@ class MyTonCore:
 		if isinstance(state, dict) and isinstance(state.get("set"), int) and state["set"] > set_start:
 			raise Exception(f"config 34 says {set_start}, already saw {state['set']}: an answer from a server that is behind")
 		using = self.local.db.get("using_controllers", list())
+		unread = None   # a controller this node uses that stays unreadable: it may be the one whose stake would say "not yet"
 		for addr in self.GetControllers():
 			what = f"controller {addr}"
 			try:
@@ -3072,7 +3074,8 @@ class MyTonCore:
 					continue   # not one of this node's controllers: it holds no stake that could be the proof
 				if self.wait_for_answer(what):
 					raise Exception(f"{what} could not be read ({e})")
-				self.local.add_log(f"CreateLoanRequest: {what} still cannot be read ({e}); it proves nothing, the node's own notes decide", "error")
+				self.local.add_log(f"CreateLoanRequest: {what} still cannot be read ({e}); it proves nothing, only a pool hash seen to move in this validator set does", "error")
+				unread = what
 				continue
 			self.answered(what)
 			if data["state"] == 3 and data["validator_set_change_time"] >= set_start:
@@ -3082,6 +3085,9 @@ class MyTonCore:
 		if isinstance(state, dict) and state.get("set") == set_start and isinstance(state.get("base"), str):
 			if str(pool["saved_validator_set_hash"]) != state["base"]:
 				return None
+			if state.get("delivered") is True and unread is not None:
+				# the note alone is the weakest proof (see the known limit) and the controller that could contradict it is silent
+				return f"the pool's hash has not moved in this validator set and {unread} cannot be read"
 			if state.get("delivered") is True:
 				self.local.add_log("CreateLoanRequest: a touch of this validator set left the wallet and the pool's hash is as at the first look; "
 					"taken as a round that had changed before that look (see the known limit in loan_request_would_change_the_round)", "warning")
