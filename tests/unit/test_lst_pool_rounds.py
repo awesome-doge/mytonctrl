@@ -505,3 +505,44 @@ def test_the_touch_says_whether_a_message_was_handed_to_the_network_and_notes_it
     _on(ton)
     _loop(ton, monkeypatch, RuntimeError("lite-client"), SET2)
     assert _loop.returned is False
+
+
+@pytest.mark.parametrize("answers, noted", [
+    ([Exception("lite-client"), 42], True),      # one failed poll, then the next seqno: the wallet took one message
+    ([43], False),                               # two messages went through: which one had the signed seqno is not known
+    ([40], False),                               # a server that is behind
+    ([41] * 20, False),                          # never moved: WaitTransaction times out
+])
+def test_the_note_that_a_touch_left_with_the_real_send_and_wait(ton: MyTonCore, monkeypatch, tmp_path, answers, noted):
+    """SendFile, WaitTransaction and get_seqno as they are; only lite-client and the clock are stand-ins."""
+    _on(ton)
+    ton.local.db["lst_pool_touch_state"] = {"set": SET2, "base": str(H1), "attempts": 0}
+    polls = list(answers)
+
+    def seqno(addr, method, *a, **kw):
+        assert method == "seqno"
+        value = polls.pop(0) if polls else answers[-1]
+        if isinstance(value, Exception):
+            raise value
+        return [value]
+
+    def sign(wallet, path, dest, coins, **kw):
+        wallet.seqno = 41
+        out = tmp_path / "signed.boc"
+        out.write_bytes(b"x")
+        return str(out)
+    wallet = _Wallet()
+    wallet.addrB64 = "wallet"
+    monkeypatch.setattr(ton, "get_config_34", lambda *a, **kw: _Set(SET2))
+    monkeypatch.setattr(ton, "get_liquid_pool_storage", lambda: dict(_pool(H1)))
+    monkeypatch.setattr(ton, "GetLiquidPoolAddr", lambda: POOL)
+    monkeypatch.setattr(ton, "GetValidatorWallet", lambda: wallet)
+    monkeypatch.setattr(ton.fift, "run", lambda args, **kw: None)
+    monkeypatch.setattr(ton, "SignBocWithWallet", sign)
+    monkeypatch.setattr(ton, "run_get_method", seqno)
+    monkeypatch.setattr(ton.liteClient, "run", lambda cmd, **kw: "")
+    monkeypatch.setattr(ton.local, "add_log", lambda *a, **kw: None)
+    monkeypatch.setattr(ton.local, "save", lambda *a, **kw: None)
+    monkeypatch.setattr("mytoncore.mytoncore.time.sleep", lambda s: None)
+    assert ton.TouchLiquidPoolAfterSetChange() is True
+    assert (ton.local.db["lst_pool_touch_state"].get("delivered") is True) is noted

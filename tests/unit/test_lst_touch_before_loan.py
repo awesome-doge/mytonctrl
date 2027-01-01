@@ -307,3 +307,13 @@ def test_a_loan_that_goes_out_on_the_note_alone_is_logged(ton: MyTonCore, monkey
     seen = _setup(ton, monkeypatch, _pool(NEW), state={"set": SET, "base": str(OLD), "attempts": 0})       # the hash moved: no such line
     ton.CreateLoanRequest(C1)
     assert seen["sent"] == ["loan"] and not any("first look" in text for _, text in seen["logs"])
+
+
+def test_a_controller_in_use_whose_getter_gives_no_answer_is_treated_like_one_that_raises(ton: MyTonCore, monkeypatch):
+    seen = _setup(ton, monkeypatch, _pool(OLD), c1=None)
+    for _ in range(MyTonCore.LST_UNREAD_LOOPS):
+        with pytest.raises(Exception, match="could not be checked .*gave no answer.* no loan request in this loop"):
+            ton.CreateLoanRequest(C2)
+    with pytest.raises(Exception, match="has not been seen to change its round"):
+        ton.CreateLoanRequest(C2)
+    assert seen["sent"] == ["touch"]
