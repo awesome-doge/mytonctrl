@@ -148,11 +148,19 @@ def _loop(ton: MyTonCore, monkeypatch, storage, set_start, send=None):
     monkeypatch.setattr(ton, "GetLiquidPoolAddr", lambda: POOL)
     monkeypatch.setattr(ton, "GetValidatorWallet", lambda: _Wallet())
     monkeypatch.setattr(ton.fift, "run", lambda args, **kw: calls.append([str(a) for a in args]))
-    monkeypatch.setattr(ton, "SignBocWithWallet", lambda wallet, path, dest, coins, **kw: signed.append((path, dest, coins)) or path + ".signed")
-    monkeypatch.setattr(ton, "SendFile", send or (lambda path, wallet=None, **kw: sent.append(path)))
+    def sign(wallet, path, dest, coins, **kw):
+        wallet.seqno = 41                      # as get_seqno leaves it when the message is signed
+        signed.append((path, dest, coins))
+        return path + ".signed"
+
+    def accepted(path, wallet=None, **kw):
+        wallet.seqno += 1                      # as WaitTransaction leaves it when the wallet took the message
+        sent.append(path)
+    monkeypatch.setattr(ton, "SignBocWithWallet", sign)
+    monkeypatch.setattr(ton, "SendFile", send or accepted)
     monkeypatch.setattr(ton.local, "add_log", lambda text, level="info": logs.append((level, text)))
     monkeypatch.setattr(ton.local, "save", lambda *a, **kw: saves.append(dict(ton.local.db.get("lst_pool_touch_state") or {})))
-    ton.TouchLiquidPoolAfterSetChange()
+    _loop.returned = ton.TouchLiquidPoolAfterSetChange()
     return calls, signed, sent, logs, saves
 
 
@@ -471,3 +479,29 @@ def test_setting_on_but_the_pool_unreadable_the_usual_request_goes_out(ton: MyTo
 def test_the_pool_offers_nothing_is_the_error_it_always_was(ton: MyTonCore, monkeypatch):
     with pytest.raises(Exception, match="cannot issue the required amount of credit"):
         _request(ton, monkeypatch, True, STORAGE, -1)
+
+
+def test_the_touch_says_whether_a_message_was_handed_to_the_network_and_notes_it_left_only_on_the_next_seqno(ton: MyTonCore, monkeypatch):
+    _on(ton)
+    _loop(ton, monkeypatch, _pool(H1), SET2)
+    assert _loop.returned is True and ton.local.db["lst_pool_touch_state"].get("delivered") is True
+    _loop(ton, monkeypatch, _pool(H2, prev_active=1), SET2)
+    assert _loop.returned is False                                                    # the round changed: nothing sent
+
+    def two_at_once(path, wallet=None, **kw):
+        wallet.seqno += 2                      # another message of the wallet went through as well: which one took the signed seqno is not known
+    _on(ton)
+    _loop(ton, monkeypatch, _pool(H1), SET1)
+    logs = _loop(ton, monkeypatch, _pool(H1), SET2, send=two_at_once)[3]
+    assert _loop.returned is True and "delivered" not in ton.local.db["lst_pool_touch_state"]
+    assert any(level == "warning" and "not counted as having left" in text for level, text in logs)
+
+    def timeout(path, wallet=None, **kw):
+        raise Exception("WaitTransaction error: time out")
+    _on(ton)
+    _loop(ton, monkeypatch, _pool(H1), SET1)
+    _loop(ton, monkeypatch, _pool(H1), SET2, send=timeout)
+    assert _loop.returned is True and "delivered" not in ton.local.db["lst_pool_touch_state"]   # handed over, not known to have left
+    _on(ton)
+    _loop(ton, monkeypatch, RuntimeError("lite-client"), SET2)
+    assert _loop.returned is False

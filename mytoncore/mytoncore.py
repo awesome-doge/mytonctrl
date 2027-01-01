@@ -2872,12 +2872,14 @@ class MyTonCore:
 		At most LST_POOL_TOUCH_ATTEMPTS messages per validator set, counted just before the message is
 		broadcast: nothing before that can cost money, so nothing before that uses an attempt.
 		The value of a touch stays in the pool. Never raises.
+		Returns True only if a touch was handed to the network in this call (it may still have timed out).
 		"""
+		tried = False
 		try:
 			if not self.lst_setting_on("lst_pool_touch"):
-				return
+				return False
 			if self.__dict__.pop("lst_touch_done_in_this_loop", False):
-				return   # already looked at before the loan, in this same loop: a touch sent then has not reached the pool yet
+				return False   # already looked at before the loan, in this same loop: a touch sent then has not reached the pool yet
 			set_start = self.get_config_34().start_work_time
 			pool = self.get_liquid_pool_storage()
 			seen = str(pool["saved_validator_set_hash"])   # as text: a 256-bit number in a JSON file
@@ -2886,25 +2888,25 @@ class MyTonCore:
 				# an older validator set than the one already seen: an answer from a server that is behind
 				# (lite-client falls back to public servers when the node is out of sync). Not a new set.
 				self.local.add_log(f"TouchLiquidPoolAfterSetChange: config 34 says {set_start}, already saw {state['set']}; nothing done", "warning")
-				return
+				return False
 			if (not isinstance(state, dict) or state.get("set") != set_start
 					or not isinstance(state.get("base"), str) or not isinstance(state.get("attempts"), int)):
 				state = {"set": set_start, "base": seen, "attempts": 0}   # the first look in this validator set
 				self.local.db["lst_pool_touch_state"] = state
 				self.local.save()
 			if seen != state["base"]:
-				return   # the round changed in this validator set
+				return False   # the round changed in this validator set
 			if pool["halted"]:
 				self.local.add_log("TouchLiquidPoolAfterSetChange: the pool is halted; nothing sent, looking again next time", "warning")
-				return
+				return False
 			if pool["prev_active"] > 0:
-				return   # the repayment changes the round
+				return False   # the repayment changes the round
 			if state["attempts"] >= self.LST_POOL_TOUCH_ATTEMPTS:
 				if state["attempts"] == self.LST_POOL_TOUCH_ATTEMPTS:
 					self.local.add_log(f"TouchLiquidPoolAfterSetChange: {state['attempts']} touches sent in the validator set of {set_start} and the pool's round has not changed; no more are sent", "error")
 					self.local.db["lst_pool_touch_state"] = {**state, "attempts": state["attempts"] + 1}   # said once
 					self.local.save()
-				return
+				return False
 			wallet = self.GetValidatorWallet()
 			body_path = self.tempDir + self.nodeName + wallet.name + "_pool_touch.boc"
 			with get_package_resource_path('mytoncore', 'contracts/liquid-staking/pool-touch.fif') as fift_script:
@@ -2916,16 +2918,27 @@ class MyTonCore:
 				self.local.save()
 			except Exception as e:   # the count in memory still bounds the sends; a full disk must not cost the touch
 				self.local.add_log(f"TouchLiquidPoolAfterSetChange: could not save the count ({e}); sending anyway", "warning")
+			signed_seqno = getattr(wallet, "seqno", None)   # SignBocWithWallet read it for the signature
+			tried = True
 			self.SendFile(signed, wallet)
-			# the wallet's seqno moved: the message is on its way to the pool and cannot be lost any more
-			self.local.db["lst_pool_touch_state"] = {**self.local.db["lst_pool_touch_state"], "delivered": True}
-			try:
-				self.local.save()
-			except Exception:
-				pass
+			# SendFile returns once the wallet's seqno is no longer the signed one. Noted as left only if it is exactly
+			# the next one: then one message with that seqno was accepted. It does not prove it was this one (another
+			# message signed with the same seqno, still under way from an earlier timeout, would look the same), and
+			# not that the pool's transaction went through. Anything else is left unnoted: one more touch, one more loop.
+			after_seqno = getattr(wallet, "seqno", None)
+			if isinstance(signed_seqno, int) and isinstance(after_seqno, int) and after_seqno == signed_seqno + 1:
+				self.local.db["lst_pool_touch_state"] = {**self.local.db["lst_pool_touch_state"], "delivered": True}
+				try:
+					self.local.save()
+				except Exception:
+					pass
+			else:
+				self.local.add_log(f"TouchLiquidPoolAfterSetChange: the wallet's seqno went from {signed_seqno} to {after_seqno}, not to the next one; this touch is not counted as having left", "warning")
 			self.local.add_log(f"TouchLiquidPoolAfterSetChange: touch {attempt} sent in the validator set of {set_start} (pool round {pool['cur_round']})", "info")
+			return True
 		except Exception as e:
 			self.local.add_log(f"TouchLiquidPoolAfterSetChange error: {e}", "error")
+			return tried
 
 	# ---- fork (LSP v2): how much to borrow with two controllers and money left for instant withdrawals ----
 	# Worked out anew at every loan from the chain alone, so there is no mode to switch and no state to keep:
@@ -3032,23 +3045,46 @@ class MyTonCore:
 		- a controller with a stake saved the hash of this validator set (at its stake or its hash update), and the
 		  pool's hash is the same one (the controller keeps the upper 128 bits);
 		- or this node saw the pool's hash move in this set, or a touch of this set left the wallet in an earlier loop.
-		Raises if the pool or a controller cannot be read: nothing is known then.
+		Raises if the pool cannot be read, or config 34 is older than the set already seen: nothing is known then.
+		A controller that cannot be read: one this node does not use is passed over; one it uses stops the request for
+		LST_UNREAD_LOOPS loops and then only counts as no proof (the node's own notes decide), never as proof.
+		Known limit: the note that a touch left says the wallet's next seqno was used, not that the pool changed its
+		round. A touch that failed inside the pool (a pool that already cannot pay its round) leaves the same note, and
+		with no staked controller of this set to contradict it the request goes out and fails the same way. Nothing the
+		node can read tells that case from a round changed before its first look; it is logged when the note decides.
 		"""
 		pool = self.get_liquid_pool_storage()
 		if pool["halted"] or pool["prev_active"] > 0:
 			return None   # halted: the pool refuses the request and it bounces; a borrower out: the round cannot change
 		set_start = self.get_config_34().start_work_time
+		state = self.local.db.get("lst_pool_touch_state")
+		if isinstance(state, dict) and isinstance(state.get("set"), int) and state["set"] > set_start:
+			raise Exception(f"config 34 says {set_start}, already saw {state['set']}: an answer from a server that is behind")
+		using = self.local.db.get("using_controllers", list())
 		for addr in self.GetControllers():
-			data = self.GetControllerData(addr)
-			if data is None:
-				raise Exception(f"controller {addr} could not be read")
+			what = f"controller {addr}"
+			try:
+				data = self.GetControllerData(addr)
+				if data is None:
+					raise Exception("the getter gave no answer")
+			except Exception as e:
+				if addr not in using:
+					continue   # not one of this node's controllers: it holds no stake that could be the proof
+				if self.wait_for_answer(what):
+					raise Exception(f"{what} could not be read ({e})")
+				self.local.add_log(f"CreateLoanRequest: {what} still cannot be read ({e}); it proves nothing, the node's own notes decide", "error")
+				continue
+			self.answered(what)
 			if data["state"] == 3 and data["validator_set_change_time"] >= set_start:
 				if pool["saved_validator_set_hash"] >> 128 == data["saved_validator_set_hash"]:
 					return None
 				return "the pool still has the validator set before this one"
-		state = self.local.db.get("lst_pool_touch_state")
 		if isinstance(state, dict) and state.get("set") == set_start and isinstance(state.get("base"), str):
-			if str(pool["saved_validator_set_hash"]) != state["base"] or state.get("delivered") is True:
+			if str(pool["saved_validator_set_hash"]) != state["base"]:
+				return None
+			if state.get("delivered") is True:
+				self.local.add_log("CreateLoanRequest: a touch of this validator set left the wallet and the pool's hash is as at the first look; "
+					"taken as a round that had changed before that look (see the known limit in loan_request_would_change_the_round)", "warning")
 				return None
 		return "the pool has not been seen to change its round in this validator set"
 
@@ -3065,10 +3101,14 @@ class MyTonCore:
 			raise Exception(f"CreateLoanRequest error: lst_pool_touch is on and the pool's round could not be checked ({e}); no loan request in this loop")
 		if why is None:
 			return
-		self.TouchLiquidPoolAfterSetChange()
+		sent = self.TouchLiquidPoolAfterSetChange()
 		self.__dict__["lst_touch_done_in_this_loop"] = True   # the loop ends with the same step: not twice
+		if sent:
+			raise Exception(f"CreateLoanRequest error: {why}; a loan request now could fail inside the pool and lock the controller. "
+				"The touch comes first, the loan in the next loop")
 		raise Exception(f"CreateLoanRequest error: {why}; a loan request now could fail inside the pool and lock the controller. "
-			"The touch comes first, the loan in the next loop")
+			"No touch was sent in this loop (its own log line above says why: the attempts of this validator set are used up, or it could not be built); "
+			"no loan request until the pool's round is seen to change")
 
 	def exact_loan(self, offer: int, min_loan: int, controller_addr: str | None = None) -> int | None:
 		"""Whole GRAM to request as both min and max, from the pool's offer (loan + interest, nano); None = keep the usual request."""

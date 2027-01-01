@@ -46,6 +46,7 @@ def _setup(ton: MyTonCore, monkeypatch, pool, c1=IDLE, c2=IDLE, touch=True, stat
     if state is not None:
         ton.local.db["lst_pool_touch_state"] = state
     ton.__dict__.pop("lst_touch_done_in_this_loop", None)
+    ton.__dict__.pop("unread", None)
     data = {C1: c1, C2: c2}
 
     def read_pool():
@@ -67,8 +68,15 @@ def _setup(ton: MyTonCore, monkeypatch, pool, c1=IDLE, c2=IDLE, touch=True, stat
     monkeypatch.setattr(ton, "GetControllerRequiredBalanceForLoan", lambda addr, loan, interest: (0, 1))
     monkeypatch.setattr(ton, "GetValidatorWallet", lambda: type("W", (), {"name": "wallet_001"})())
     monkeypatch.setattr(ton.fift, "run", lambda args, **kw: None)
-    monkeypatch.setattr(ton, "SignBocWithWallet", lambda wallet, path, dest, coins, **kw: ("loan" if "loan_request" in path else "touch", dest, coins))
-    monkeypatch.setattr(ton, "SendFile", lambda signed, wallet=None, **kw: seen["sent"].append(signed[0]))
+    def sign(wallet, path, dest, coins, **kw):
+        wallet.seqno = 41                                  # as get_seqno leaves it when the message is signed
+        return ("loan" if "loan_request" in path else "touch", dest, coins)
+
+    def accepted(signed, wallet=None, **kw):
+        wallet.seqno += seen.get("seqno_step", 1)          # as WaitTransaction leaves it
+        seen["sent"].append(signed[0])
+    monkeypatch.setattr(ton, "SignBocWithWallet", sign)
+    monkeypatch.setattr(ton, "SendFile", accepted)
     monkeypatch.setattr(ton, "WaitLoan", lambda addr: None)
     monkeypatch.setattr(ton.local, "add_log", lambda text, level="info": seen["logs"].append((level, text)))
     monkeypatch.setattr(ton.local, "save", lambda *a, **kw: None)
@@ -174,3 +182,128 @@ def test_in_the_election_loop_the_touch_is_sent_once_and_the_error_is_the_loops_
     with pytest.raises(Exception, match="The touch comes first"):
         ValidatorModule(ton, ton.local).run_elections()
     assert seen["sent"] == ["touch"]
+
+
+# ---- follow-ups of the review of 2027-01-01 ----
+
+def test_a_controller_staked_at_the_very_start_of_this_set_is_proof(ton: MyTonCore, monkeypatch):
+    """A stake writes the set's own start time into the controller: equal, not later."""
+    at_start = {**STAKED_THIS_SET, "validator_set_change_time": SET}
+    seen = _setup(ton, monkeypatch, _pool(NEW), c1=at_start)
+    ton.CreateLoanRequest(C2)
+    assert seen["sent"] == ["loan"]
+    seen = _setup(ton, monkeypatch, _pool(OLD), c1=at_start)
+    with pytest.raises(Exception, match="the pool still has the validator set before this one"):
+        ton.CreateLoanRequest(C2)
+    assert seen["sent"] == ["touch"]
+
+
+def test_the_attempts_of_this_set_are_used_up_no_loan_and_the_error_does_not_promise_a_touch(ton: MyTonCore, monkeypatch):
+    used_up = {"set": SET, "base": str(OLD), "attempts": MyTonCore.LST_POOL_TOUCH_ATTEMPTS}
+    seen = _setup(ton, monkeypatch, _pool(OLD), state=used_up)
+    with pytest.raises(Exception, match="No touch was sent in this loop") as e:
+        ton.CreateLoanRequest(C1)
+    assert seen["sent"] == [] and "The touch comes first" not in str(e.value)
+    ton.TouchLiquidPoolAfterSetChange()                       # the end of the same loop
+    with pytest.raises(Exception, match="No touch was sent in this loop"):   # and every later loop of that set
+        ton.CreateLoanRequest(C1)
+    assert seen["sent"] == []
+    # the round is seen to change (a repayment, somebody's deposit): the loan goes
+    seen = _setup(ton, monkeypatch, _pool(NEW), state={**used_up, "attempts": MyTonCore.LST_POOL_TOUCH_ATTEMPTS + 1})
+    ton.CreateLoanRequest(C1)
+    assert seen["sent"] == ["loan"]
+
+
+def test_a_touch_that_could_not_be_built_is_not_permission_to_borrow(ton: MyTonCore, monkeypatch):
+    seen = _setup(ton, monkeypatch, _pool(OLD))
+
+    def no_fift(args, **kw):
+        if "pool-touch" in str(args[0]):
+            raise Exception("fift: not found")
+    monkeypatch.setattr(ton.fift, "run", no_fift)
+    with pytest.raises(Exception, match="No touch was sent in this loop"):
+        ton.CreateLoanRequest(C1)
+    assert seen["sent"] == [] and ton.local.db["lst_pool_touch_state"]["attempts"] == 0, "nothing left the node: no attempt used"
+
+
+def test_config_34_older_than_the_set_already_seen_means_no_loan_request(ton: MyTonCore, monkeypatch):
+    """A server that is behind answers with the set before. A controller staked in that older set would then pass
+    for one of this set and 'prove' a pool that has not changed its round."""
+    newer = {"set": SET + 65536, "base": str(OLD), "attempts": 1, "delivered": True}
+    seen = _setup(ton, monkeypatch, _pool(OLD), c1=STAKED_THIS_SET | {"saved_validator_set_hash": OLD >> 128}, state=newer)
+    with pytest.raises(Exception, match="could not be checked .*already saw.* no loan request in this loop"):
+        ton.CreateLoanRequest(C2)
+    assert seen["sent"] == []
+
+
+def test_a_seqno_that_did_not_move_by_exactly_one_is_not_a_touch_that_left(ton: MyTonCore, monkeypatch):
+    seen = _setup(ton, monkeypatch, _pool(OLD))
+    seen["seqno_step"] = 2
+    with pytest.raises(Exception, match="The touch comes first"):
+        ton.CreateLoanRequest(C1)
+    assert seen["sent"] == ["touch"] and "delivered" not in ton.local.db["lst_pool_touch_state"]
+    ton.__dict__.pop("lst_touch_done_in_this_loop", None)          # the next loop: still no proof, so a touch and no loan
+    with pytest.raises(Exception, match="The touch comes first"):
+        ton.CreateLoanRequest(C1)
+    assert seen["sent"] == ["touch", "touch"]
+
+
+def test_a_flag_left_over_from_a_loop_that_died_costs_one_loop_and_no_more(ton: MyTonCore, monkeypatch):
+    seen = _setup(ton, monkeypatch, _pool(OLD))
+    ton.__dict__["lst_touch_done_in_this_loop"] = True
+    with pytest.raises(Exception, match="No touch was sent in this loop"):
+        ton.CreateLoanRequest(C1)
+    assert seen["sent"] == []
+    ton.TouchLiquidPoolAfterSetChange()                            # the end of that loop takes the flag away
+    assert "lst_touch_done_in_this_loop" not in ton.__dict__ and seen["sent"] == []
+    with pytest.raises(Exception, match="The touch comes first"):
+        ton.CreateLoanRequest(C1)
+    assert seen["sent"] == ["touch"]
+
+
+def test_a_controller_this_node_does_not_use_may_be_unreadable(ton: MyTonCore, monkeypatch):
+    left = {"set": SET, "base": str(NEW), "attempts": 1, "delivered": True}
+    seen = _setup(ton, monkeypatch, _pool(NEW), c1=RuntimeError("account state is empty"), state=left)
+    ton.local.db["using_controllers"] = [C2]
+    ton.CreateLoanRequest(C2)
+    assert seen["sent"] == ["loan"]
+    seen = _setup(ton, monkeypatch, _pool(OLD), c1=None)            # and it proves nothing either way: the notes decide
+    ton.local.db["using_controllers"] = [C2]
+    with pytest.raises(Exception, match="has not been seen to change its round"):
+        ton.CreateLoanRequest(C2)
+    assert seen["sent"] == ["touch"]
+
+
+def test_a_controller_in_use_that_stays_unreadable_stops_the_request_for_a_few_loops_then_counts_as_no_proof_never_as_proof(ton: MyTonCore, monkeypatch):
+    left = {"set": SET, "base": str(NEW), "attempts": 1, "delivered": True}
+    seen = _setup(ton, monkeypatch, _pool(NEW), c1=RuntimeError("lite-client"), state=left)
+    for _ in range(MyTonCore.LST_UNREAD_LOOPS):
+        with pytest.raises(Exception, match="could not be checked .* no loan request in this loop"):
+            ton.CreateLoanRequest(C2)
+    assert seen["sent"] == []
+    ton.CreateLoanRequest(C2)                                       # after that the node's own notes decide: here they allow it
+    assert seen["sent"] == ["loan"] and any(level == "error" and "it proves nothing" in text for level, text in seen["logs"])
+    # the same with no notes: still no loan, the touch goes first. An unreadable controller never opens the way by itself.
+    seen = _setup(ton, monkeypatch, _pool(OLD), c1=RuntimeError("lite-client"))
+    for _ in range(MyTonCore.LST_UNREAD_LOOPS):
+        with pytest.raises(Exception, match="could not be checked"):
+            ton.CreateLoanRequest(C2)
+    with pytest.raises(Exception, match="has not been seen to change its round"):
+        ton.CreateLoanRequest(C2)
+    assert seen["sent"] == ["touch"]
+    # one good answer in between starts the count anew
+    seen = _setup(ton, monkeypatch, _pool(NEW), c1=RuntimeError("lite-client"), state=left)
+    with pytest.raises(Exception, match="could not be checked"):
+        ton.CreateLoanRequest(C2)
+    monkeypatch.setattr(ton, "GetControllerData", lambda addr: IDLE)
+    ton.CreateLoanRequest(C2)
+    assert ton.__dict__.get("unread", {}) == {}
+
+
+def test_a_loan_that_goes_out_on_the_note_alone_is_logged(ton: MyTonCore, monkeypatch):
+    seen = _setup(ton, monkeypatch, _pool(NEW), state={"set": SET, "base": str(NEW), "attempts": 1, "delivered": True})
+    ton.CreateLoanRequest(C1)
+    assert seen["sent"] == ["loan"] and any(level == "warning" and "the pool's hash is as at the first look" in text for level, text in seen["logs"])
+    seen = _setup(ton, monkeypatch, _pool(NEW), state={"set": SET, "base": str(OLD), "attempts": 0})       # the hash moved: no such line
+    ton.CreateLoanRequest(C1)
+    assert seen["sent"] == ["loan"] and not any("first look" in text for _, text in seen["logs"])
