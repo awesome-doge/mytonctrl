@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime
+import math
 import os
 import time
 import json
@@ -26,20 +27,21 @@ LST_DUTY_INTERVAL_MAX = 600
 
 def duty_interval(setting, default, log=None):
     """Seconds between two runs of run_elections. `lst_duty_interval` unset: `default`, as before the setting existed.
-    A whole number of seconds from 120 to 600 is taken as it is; a number outside is brought to the nearest end and said;
-    anything else is said and ignored. Read once when mytoncore starts: to change or undo it, `set` and restart mytoncore."""
+    A whole number of seconds from 120 to 600 is taken as it is; a positive number outside is brought to the nearest end
+    and said; anything else (text, true/false, zero or less, not finite) is said and ignored, and never stops the loop.
+    Read once when mytoncore starts: to change or undo it, `set` and restart mytoncore."""
     if setting is None:
         return default
-    if isinstance(setting, bool) or not isinstance(setting, (int, float)) or setting != setting:
+    if isinstance(setting, bool) or not isinstance(setting, (int, float)) or not math.isfinite(setting) or setting <= 0:
         if log:
-            log(f"lst_duty_interval is {setting!r}, not a number of seconds; the loop stays at {default} s", "error")
+            log(f"lst_duty_interval is {setting!r}, not a number of seconds above 0; the loop stays at {default} s", "error")
         return default
     t = int(setting)
     took = min(max(t, LST_DUTY_INTERVAL_MIN), LST_DUTY_INTERVAL_MAX)
     if log:
         if took != setting:
             log(f"lst_duty_interval is {setting!r}; taken as {took} s (allowed: {LST_DUTY_INTERVAL_MIN} to {LST_DUTY_INTERVAL_MAX})", "warning")
-        log(f"run_elections every {took} s (lst_duty_interval; without it {default} s)", "info")
+        log(f"run_elections every {took} s (lst_duty_interval, read at this start; without it {default} s)", "info")
     return took
 
 
@@ -274,7 +276,10 @@ class BackgroundRunner:
             t = 300
         # fork (LSP v2): the controller contract lets anyone do a duty 600 s after it is due and pays them
         # 10 GRAM from the validator's own money; a loop of 600 s leaves no margin. Off unless set.
-        t = duty_interval(self._local.db.get("lst_duty_interval"), t, self._local.add_log)
+        try:
+            t = duty_interval(self._local.db.get("lst_duty_interval"), t, self._local.add_log)
+        except Exception as e:   # an optional setting must never keep the elections loop from starting
+            self._local.add_log(f"lst_duty_interval could not be read ({e}); the loop stays at {t} s", "error")
 
         self._local.start_cycle(self._validator_module.run_elections, sec=t)
         self._local.start_cycle(self._offers, sec=600)

@@ -699,6 +699,13 @@ class GeneralModule(MtcModule):
             if not re.fullmatch(r"0|[1-9][0-9]{0,5}", value, re.ASCII) or int(value) > 100000:   # "0100" would be stored as text and read as 0
                 color_print(f"{{red}} Error: {name} must be a whole number of GRAM, 0 to 100000{{endc}}")
                 return
+        if name == "lst_duty_interval":
+            # fork (LSP v2): "240s" or "0240" would be stored as text and ignored at the next start with only a log line
+            value = value.strip()
+            if not re.fullmatch(r"[1-9][0-9]{2}", value, re.ASCII) or not 120 <= int(value) <= 600:
+                color_print(f"{{red}} Error: {name} must be a whole number of seconds, 120 to 600{{endc}}")
+                return
+            color_print(f"{name} is read when mytoncore starts: restart mytoncore for it to take effect")
         if name == "accept_profit_share":
             # fork (LSP v2): a string such as "True" or "on" would be stored as text, shown as
             # True in the settings table, and read as off — refuse anything but true / false,
