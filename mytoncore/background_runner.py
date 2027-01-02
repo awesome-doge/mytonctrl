@@ -45,6 +45,36 @@ def duty_interval(setting, default, log=None):
     return took
 
 
+LST_DUTY_RETRY = 20        # seconds between two looks while a duty that is due has not been done
+LST_DUTY_RETRIES = 8       # looks per wait; after them the loop waits out its usual time
+LST_DUTY_MIN_GAP = 5       # never two passes closer than this
+
+
+def duty_wake(now, deadline, moments, retries_left):
+    """When to wake next while waiting for `deadline` (the next full run of run_elections), and why.
+    Returns (time, "full") or (time, "duty"). A duty wake is at the first moment still ahead, or LST_DUTY_RETRY s from
+    now while a moment is already past and looks remain — whichever is sooner; never before now + LST_DUTY_MIN_GAP;
+    at or after the deadline it is the full run instead. Pure: no clock, no reads. Anything not understood means the
+    full run at the deadline."""
+    try:
+        if not (_is_time(now) and _is_time(deadline)):
+            return (deadline, "full")
+        ms = [m for m in moments if _is_time(m)]
+        candidates = [m for m in ms if m > now]
+        if retries_left > 0 and any(m <= now for m in ms):
+            candidates.append(now + LST_DUTY_RETRY)
+        if not candidates:
+            return (deadline, "full")
+        at = max(min(candidates), now + LST_DUTY_MIN_GAP)
+        return (at, "duty") if at < deadline else (deadline, "full")
+    except Exception:
+        return (deadline, "full")
+
+
+def _is_time(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
 class BackgroundRunner:
     def __init__(self, local: MyPyClass):
         self._local = local
@@ -57,6 +87,46 @@ class BackgroundRunner:
         self._prometheus_module = PrometheusModule(self._ton, local)
 
         self._slash_time: int | None = None
+        self._duty_past = [None, LST_DUTY_RETRIES]   # the earliest duty moment already past, and the looks left for it
+
+    def _elections_turn(self, t):
+        """fork (LSP v2, lst_duty_wake): one full run of run_elections, then the wait of `t` seconds that start_cycle
+        would sleep through, woken only at the moments a controller's duty becomes possible. A wake does the controllers'
+        duties (update the validator set, recover the stake) and nothing else: no election entry, no loan, no touch.
+        Same thread as run_elections, so the validator wallet never has two senders. With the setting off, or liquid
+        staking off, or nothing due: run, then sleep t — what start_cycle does.
+        A duty that stays undone is looked at LST_DUTY_RETRIES times in all, not per turn: after that only the full runs try."""
+        self._local.try_function(self._validator_module.run_elections, log_traceback=True)
+        deadline = time.time() + t
+        while self._local.working:
+            now = time.time()
+            if now >= deadline:
+                return
+            at, why = (deadline, "full")
+            try:
+                if self._ton.lst_setting_on("lst_duty_wake") and self._ton.using_liquid_staking():
+                    moments = self._ton.lst_duty_moments()
+                    past = min([m for m in moments if m <= now], default=None)
+                    if past != self._duty_past[0]:
+                        self._duty_past = [past, LST_DUTY_RETRIES]
+                    at, why = duty_wake(now, deadline, moments, self._duty_past[1])
+                    if why == "duty" and past is not None:
+                        self._duty_past[1] -= 1   # the pass at this wake also looks at the one already due
+            except Exception as e:
+                at, why = (deadline, "full")
+                self._local.add_log(f"lst_duty_wake: {e}; waiting for the next full run", "error")
+            time.sleep(max(0, min(at, deadline) - now))
+            if why == "full":
+                return
+            self._local.add_log("lst_duty_wake: a controller duty is due; start ControllersUpdateValidatorSet", "debug")
+            self._local.try_function(self._ton.ControllersUpdateValidatorSet, log_traceback=True)
+
+    def _elections_loop(self, t):
+        while self._local.working:
+            started = time.time()
+            self._elections_turn(t)
+            if time.time() - started < 1:   # whatever went wrong, never a tight loop
+                time.sleep(t)
 
     def _offers(self):
         save_offers = self._ton.GetSaveOffers()
@@ -281,7 +351,16 @@ class BackgroundRunner:
         except Exception as e:   # an optional setting must never keep the elections loop from starting
             self._local.add_log(f"lst_duty_interval could not be read ({e}); the loop stays at {t} s", "error")
 
-        self._local.start_cycle(self._validator_module.run_elections, sec=t)
+        wake = False
+        try:
+            wake = self._ton.lst_setting_on("lst_duty_wake") and self._ton.using_liquid_staking()
+        except Exception as e:
+            self._local.add_log(f"lst_duty_wake could not be read ({e}); the elections loop runs as without it", "error")
+        if wake:   # read at this start; once on, turning it off takes effect at the next turn without a restart
+            self._local.add_log(f"run_elections every {t} s, with wakes when a controller duty is due (lst_duty_wake)", "info")
+            self._local.start_thread(self._elections_loop, name="run_elections", args=(t,))
+        else:
+            self._local.start_cycle(self._validator_module.run_elections, sec=t)
         self._local.start_cycle(self._offers, sec=600)
         self._local.start_cycle(self._save_past_events, sec=300)
 

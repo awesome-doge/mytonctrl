@@ -55,6 +55,7 @@ SETTINGS = {
     'lst_two_controllers': Setting('liquid-staking', False, 'With lst_exact_loan: when the pool holds more than one controller may borrow and the other one can take the rest, borrow half. true/false'),
     'lst_loan_reserve': Setting('liquid-staking', 0, 'With lst_exact_loan: GRAM left in the liquid pool at each loan, for instant withdrawals'),
     'lst_duty_interval': Setting('liquid-staking', None, 'Seconds between two runs of the elections loop (update the validator set on the controllers, recover the stake, borrow, stake). A whole number, 120 to 600; not set = 600. Takes effect when mytoncore is restarted'),
+    'lst_duty_wake': Setting('liquid-staking', False, 'Between two runs of the elections loop, wake when a controller duty becomes possible (validator set just changed; stake just unfrozen) and do it then. true/false. Takes effect when mytoncore is restarted'),
     'accept_profit_share': Setting('liquid-staking', False, 'Send acceptable_profit_share in loan requests (LSP v2 controllers with a profit share). true/false'),
     'duplicateSendfile': Setting(None, True, 'Duplicate external to public Liteservers'),
     'sendTelemetry': Setting(None, True, 'Send node telemetry'),

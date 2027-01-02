@@ -230,7 +230,7 @@ def test_config_34_older_than_the_set_already_seen_means_no_loan_request(ton: My
     """A server that is behind answers with the set before. A controller staked in that older set would then pass
     for one of this set and 'prove' a pool that has not changed its round."""
     newer = {"set": SET + 65536, "base": str(OLD), "attempts": 1, "delivered": True}
-    seen = _setup(ton, monkeypatch, _pool(OLD), c1=STAKED_THIS_SET | {"saved_validator_set_hash": OLD >> 128}, state=newer)
+    seen = _setup(ton, monkeypatch, _pool(OLD), c1={**STAKED_THIS_SET, "saved_validator_set_hash": OLD >> 128}, state=newer)
     with pytest.raises(Exception, match="could not be checked .*already saw.* no loan request in this loop"):
         ton.CreateLoanRequest(C2)
     assert seen["sent"] == []

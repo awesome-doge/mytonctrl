@@ -3406,6 +3406,45 @@ class MyTonCore:
 			self.HandleControllerPendingWithdraw(controllerPendingWithdraws, controllerAddr)
 		if controllerAddr not in controllers:
 			self.WithdrawFromController(controllerAddr)
+		self.lst_duty_note(controllerAddr, controllerData, config34)
+
+	LST_DUTY_AFTER_SET = 10      # seconds after the set's end before the update is tried: the new set is in config 34 a few seconds after it
+	LST_DUTY_AFTER_UNFREEZE = 68   # the contract refuses a recovery in the first 60 s by block time, which runs a few seconds behind this clock
+
+	def lst_duty_note(self, controllerAddr, controllerData, config34):
+		"""fork (LSP v2, lst_duty_wake): what this pass saw of one controller, kept in memory only, for lst_duty_moments.
+		Nothing here can raise into the pass."""
+		try:
+			seen = self.__dict__.setdefault("lst_duty_seen", {})
+			seen[controllerAddr] = {
+				"state": controllerData["state"], "count": controllerData["validator_set_changes_count"],
+				"change_time": controllerData["validator_set_change_time"], "held_for": controllerData["stake_held_for"],
+				"set_start": config34.start_work_time, "set_end": config34.end_work_time,
+			}
+		except Exception:
+			self.__dict__.get("lst_duty_seen", {}).pop(controllerAddr, None)
+
+	def lst_duty_moments(self):
+		"""Moments (unix seconds) at which a controller's duty becomes possible, from what the last pass saw; no reads.
+		A staked controller that has seen fewer than two set changes is due just after the current set ends (or now, if
+		it has not yet been told of the set that began); one that has seen two is due 68 s after its stake unfreezes.
+		Anything that cannot be understood gives no moment: the loop then waits its usual time."""
+		moments = []
+		using = set(self.local.db.get("using_controllers", list()) + self.local.db.get("user_controllers", list()) + self.local.db.get("old_controllers", list()))
+		for addr, c in list(self.__dict__.get("lst_duty_seen", {}).items()):
+			try:
+				if addr not in using or c["state"] != 3:
+					continue
+				ints = [c[k] for k in ("count", "change_time", "held_for", "set_start", "set_end")]
+				if any(isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in ints):
+					continue
+				if c["count"] < 2:
+					moments.append(c["set_start"] if c["change_time"] < c["set_start"] else c["set_end"] + self.LST_DUTY_AFTER_SET)
+				elif 0 < c["held_for"] <= 2 ** 20:
+					moments.append(c["change_time"] + c["held_for"] + self.LST_DUTY_AFTER_UNFREEZE)
+			except Exception:
+				continue
+		return sorted(moments)
 
 	def ControllerUpdateValidatorSetProcess(self, controllerAddr, wallet):
 		self.local.add_log("start ControllerUpdateValidatorSetProcess function", "debug")
