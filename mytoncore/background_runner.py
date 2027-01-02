@@ -20,6 +20,29 @@ from modules.prometheus import PrometheusModule
 from modules.validator import ValidatorModule
 
 
+LST_DUTY_INTERVAL_MIN = 120   # a loop with a loan in it takes about a minute: keep well clear of overlapping the next one's wallet seqno
+LST_DUTY_INTERVAL_MAX = 600
+
+
+def duty_interval(setting, default, log=None):
+    """Seconds between two runs of run_elections. `lst_duty_interval` unset: `default`, as before the setting existed.
+    A whole number of seconds from 120 to 600 is taken as it is; a number outside is brought to the nearest end and said;
+    anything else is said and ignored. Read once when mytoncore starts: to change or undo it, `set` and restart mytoncore."""
+    if setting is None:
+        return default
+    if isinstance(setting, bool) or not isinstance(setting, (int, float)) or setting != setting:
+        if log:
+            log(f"lst_duty_interval is {setting!r}, not a number of seconds; the loop stays at {default} s", "error")
+        return default
+    t = int(setting)
+    took = min(max(t, LST_DUTY_INTERVAL_MIN), LST_DUTY_INTERVAL_MAX)
+    if log:
+        if took != setting:
+            log(f"lst_duty_interval is {setting!r}; taken as {took} s (allowed: {LST_DUTY_INTERVAL_MIN} to {LST_DUTY_INTERVAL_MAX})", "warning")
+        log(f"run_elections every {took} s (lst_duty_interval; without it {default} s)", "info")
+    return took
+
+
 class BackgroundRunner:
     def __init__(self, local: MyPyClass):
         self._local = local
@@ -249,6 +272,9 @@ class BackgroundRunner:
         t = 600
         if network_name != "mainnet":
             t = 300
+        # fork (LSP v2): the controller contract lets anyone do a duty 600 s after it is due and pays them
+        # 10 GRAM from the validator's own money; a loop of 600 s leaves no margin. Off unless set.
+        t = duty_interval(self._local.db.get("lst_duty_interval"), t, self._local.add_log)
 
         self._local.start_cycle(self._validator_module.run_elections, sec=t)
         self._local.start_cycle(self._offers, sec=600)
