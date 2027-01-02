@@ -50,7 +50,7 @@ LST_DUTY_RETRY = LST_DUTY_GAPS[0]
 LST_DUTY_RETRIES = len(LST_DUTY_GAPS)   # looks per controller and due moment; after them only the full runs try
 LST_DUTY_MIN_GAP = 5       # never two passes closer than this
 LST_DUTY_PASSES = 12       # duty passes in one wait, whatever the moments say
-LST_DUTY_UNREAD_REFILL = 1800   # seconds after which a controller that cannot be read gets its looks again
+LST_DUTY_UNREAD_REFILL = 21600   # seconds (6 h) after which a controller that cannot be read gets its looks again: a few reads a day, not hundreds
 LST_DUTY_WALLET_QUIET = 75      # seconds without a duty wake after a message of the wallet was not seen to land
 
 

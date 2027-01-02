@@ -500,16 +500,16 @@ def test_flipping_between_unread_and_due_does_not_renew_the_looks(monkeypatch):
     def moments(now): flip[0] += 1; return {"A": 0 if flip[0] % 2 else 9_000.0}
     r._ton.moments = moments
     for _ in range(6): r._elections_turn(600)   # an hour
-    assert len([1 for k, _ in r._ton.calls if k == "duty"]) <= 3 * LST_DUTY_RETRIES   # the duty's eight, and the unread eight given twice in an hour; it was 72
+    assert len([1 for k, _ in r._ton.calls if k == "duty"]) <= 2 * LST_DUTY_RETRIES   # the duty's eight and the unread eight; it was 72
 
 
-def test_an_unreadable_controller_gets_its_looks_again_after_half_an_hour(monkeypatch):
+def test_an_unreadable_controller_gets_its_looks_again_only_after_six_hours(monkeypatch):
     r, clock = _runner(monkeypatch)
     r._ton.moments = {"A": 0}
-    for _ in range(3): r._elections_turn(600)
+    for _ in range(35): r._elections_turn(600)   # 5 h 50 min
     assert len([1 for k, _ in r._ton.calls if k == "duty"]) == LST_DUTY_RETRIES
     for _ in range(3): r._elections_turn(600)
-    assert len([1 for k, _ in r._ton.calls if k == "duty"]) == 2 * LST_DUTY_RETRIES and LST_DUTY_UNREAD_REFILL == 1800
+    assert len([1 for k, _ in r._ton.calls if k == "duty"]) == 2 * LST_DUTY_RETRIES and LST_DUTY_UNREAD_REFILL == 21600
 
 
 def test_no_wake_while_a_message_of_the_wallet_may_be_on_its_way(monkeypatch):
