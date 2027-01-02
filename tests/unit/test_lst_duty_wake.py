@@ -6,7 +6,7 @@ import types
 import pytest
 
 import mytoncore.background_runner as br
-from mytoncore.background_runner import duty_wake, LST_DUTY_GAPS, LST_DUTY_RETRY, LST_DUTY_RETRIES, LST_DUTY_MIN_GAP, LST_DUTY_PASSES
+from mytoncore.background_runner import duty_wake, LST_DUTY_GAPS, LST_DUTY_RETRY, LST_DUTY_RETRIES, LST_DUTY_MIN_GAP, LST_DUTY_PASSES, LST_DUTY_UNREAD_REFILL, LST_DUTY_WALLET_QUIET
 from mytoncore.mytoncore import MyTonCore
 
 SET = 1_798_900_000
@@ -376,6 +376,162 @@ def test_a_clock_set_back_during_the_wait_does_not_delay_the_next_full_run(monke
     assert mono[0] == 1_600.0   # 600 s of sleep in all, as start_cycle would
 
 
+# ---- third round (second independent review, 2027-01-03) ----
+
+def test_a_send_that_raises_after_a_good_note_marks_the_controller_unread(ton: MyTonCore, monkeypatch):
+    seq = [_data()]
+    _pass(ton, monkeypatch, lambda: seq[0])
+    ton.ControllersUpdateValidatorSet()
+    assert ton.lst_duty_seen[C1]["state"] == 3   # a good note first
+    seq[0] = _data(validator_set_changes_count=1, validator_set_change_time=SET - 65000)
+    def boom(a, w): raise Exception("WaitTransaction error: time out")
+    monkeypatch.setattr(ton, "ControllerUpdateValidatorSetProcess", boom)
+    ton.ControllersUpdateValidatorSet()
+    assert ton.lst_duty_seen[C1] == {"unread": True}
+
+
+def test_user_controllers_have_moments_too(ton: MyTonCore):
+    ton.local.db["using_controllers"] = []; ton.local.db["user_controllers"] = [C1]
+    ton.__dict__["lst_duty_seen"] = {C1: _seen(count=1)}
+    assert ton.lst_duty_moments() == {C1: END + 10}
+    ton.local.db["user_controllers"] = []
+
+
+def test_a_wallet_wait_that_times_out_is_remembered(ton: MyTonCore, monkeypatch):
+    import time as _t
+    monkeypatch.setattr(_t, "sleep", lambda s: None)
+    monkeypatch.setattr(ton, "get_seqno", lambda w: 7)
+    ton.__dict__.pop("lst_wallet_waited", None)
+    with pytest.raises(Exception, match="WaitTransaction error: time out"):
+        ton.WaitTransaction(object(), 7, timeout=6)
+    assert isinstance(ton.lst_wallet_waited, float)
+    ton.__dict__.pop("lst_wallet_waited")
+    monkeypatch.setattr(ton, "get_seqno", lambda w: 8)
+    ton.WaitTransaction(object(), 7, timeout=6)
+    assert "lst_wallet_waited" not in ton.__dict__
+
+
+def test_a_full_run_that_raises_does_not_raise_out_of_the_turn(monkeypatch):
+    r, clock = _runner(monkeypatch)
+    class VM:
+        def run_elections(self): clock.now += 5; raise Exception("no loan this round")
+    r._validator_module = VM()
+    r._elections_turn(600)   # ElectionEntry often raises; the wait still follows
+    assert clock.now == 10_605.0 and any("no loan this round" in t for _, t in r._local.logs)
+
+
+def test_a_turn_that_raises_after_a_while_is_still_followed_by_the_wait(monkeypatch):
+    r, clock = _runner(monkeypatch)
+    starts = []
+    def turn(t):
+        starts.append(clock.now); clock.now += 5
+        if len(starts) == 3: r._local.working = False
+        raise RuntimeError("x")
+    r._elections_turn = turn
+    r._elections_loop(600)
+    assert starts == [10_000.0, 10_605.0, 11_210.0]   # never full runs five seconds apart
+
+
+def test_the_loop_measures_a_turn_on_the_monotonic_clock(monkeypatch):
+    r, clock = _runner(monkeypatch)
+    mono = [0.0]; clock.monotonic = lambda: mono[0]
+    n = []
+    def turn(t):
+        n.append(1); mono[0] += 600; clock.now -= 7200   # a full turn, while the wall clock is set back
+        if len(n) == 2: r._local.working = False
+    r._elections_turn = turn
+    r._elections_loop(600)
+    assert clock.sleeps == []   # a turn that lasted its time is not slept after again
+
+
+def test_a_broken_log_does_not_end_the_thread(monkeypatch):
+    r, clock = _runner(monkeypatch)
+    n = []
+    def turn(t):
+        n.append(1)
+        if len(n) == 2: r._local.working = False
+        raise RuntimeError("x")
+    def bad_log(*a, **k): raise OSError("disk full")
+    r._elections_turn = turn; r._local.add_log = bad_log
+    r._elections_loop(600)
+    assert len(n) == 2
+
+
+def test_the_service_passes_the_interval_setting_to_the_loop(monkeypatch):
+    r = _start(monkeypatch, True, db={"lst_duty_interval": 240})
+    assert [t for t in r._local.threads if t[0] == "run_elections"] == [("run_elections", "_elections_loop", (240,))]
+
+
+def test_two_controllers_due_with_different_looks_left(monkeypatch):
+    r, clock = _runner(monkeypatch)
+    r._duty_looks = {"A": {"m": 9_000.0, "left": 1, "un": 8, "at": clock.monotonic()}, "B": {"m": 9_500.0, "left": 6, "un": 8, "at": clock.monotonic()}}
+    due, most = r._duty_due({"A": 9_000.0, "B": 9_500.0, "C": 20_000.0}, clock.now, clock.monotonic())
+    assert due == ["A", "B"] and most == 6
+    r._duty_looked(due, {"A": 9_000.0, "B": 9_500.0})
+    assert (r._duty_looks["A"]["left"], r._duty_looks["B"]["left"]) == (0, 5)
+    due, most = r._duty_due({"A": 9_000.0, "B": 9_500.0}, clock.now, clock.monotonic())
+    assert due == ["B"] and most == 5   # the one with no looks left is not counted as due
+
+
+def test_a_moment_still_ahead_already_has_its_looks(monkeypatch):
+    r, clock = _runner(monkeypatch)
+    due, most = r._duty_due({"A": clock.now + 300}, clock.now, clock.monotonic())
+    assert due == [] and r._duty_looks["A"]["left"] == LST_DUTY_RETRIES
+
+
+def test_a_send_that_fails_at_its_moment_is_retried_even_after_the_unread_looks_were_used(monkeypatch):
+    r, clock = _runner(monkeypatch)
+    r._ton.moments = {"A": 0}
+    r._elections_turn(600)   # unreadable for a whole wait: its eight looks for that are used
+    assert r._duty_looks["A"]["un"] == 0
+    r._ton.calls.clear()
+    state = {"m": 10_900.0}
+    r._ton.moments = lambda now: {"A": state["m"]}
+    def after(ton): state["m"] = 0   # the pass at the moment raised on the send: unread again
+    r._ton.after = after
+    r._elections_turn(600)
+    duty = [t for k, t in r._ton.calls if k == "duty"]
+    assert duty[:4] == [10_900.0, 10_920.0, 10_940.0, 10_960.0]   # retried on the duty's own looks
+
+
+def test_flipping_between_unread_and_due_does_not_renew_the_looks(monkeypatch):
+    r, clock = _runner(monkeypatch)
+    flip = [0]
+    def moments(now): flip[0] += 1; return {"A": 0 if flip[0] % 2 else 9_000.0}
+    r._ton.moments = moments
+    for _ in range(6): r._elections_turn(600)   # an hour
+    assert len([1 for k, _ in r._ton.calls if k == "duty"]) <= 3 * LST_DUTY_RETRIES   # the duty's eight, and the unread eight given twice in an hour; it was 72
+
+
+def test_an_unreadable_controller_gets_its_looks_again_after_half_an_hour(monkeypatch):
+    r, clock = _runner(monkeypatch)
+    r._ton.moments = {"A": 0}
+    for _ in range(3): r._elections_turn(600)
+    assert len([1 for k, _ in r._ton.calls if k == "duty"]) == LST_DUTY_RETRIES
+    for _ in range(3): r._elections_turn(600)
+    assert len([1 for k, _ in r._ton.calls if k == "duty"]) == 2 * LST_DUTY_RETRIES and LST_DUTY_UNREAD_REFILL == 1800
+
+
+def test_no_wake_while_a_message_of_the_wallet_may_be_on_its_way(monkeypatch):
+    r, clock = _runner(monkeypatch)
+    r._ton.moments = [10_010.0]
+    r._ton.after = lambda ton: setattr(ton, "moments", [])
+    r._ton.lst_wallet_waited = clock.monotonic() - 5   # the full run ended on a wait that timed out 5 s ago
+    r._elections_turn(600)
+    assert [t for k, t in r._ton.calls if k == "duty"] == [10_000.0 + LST_DUTY_WALLET_QUIET - 5]
+    r._ton.calls.clear(); r._ton.moments = [10_610.0]
+    r._elections_turn(600)   # long ago by now: no hold
+    assert [t for k, t in r._ton.calls if k == "duty"] == [10_610.0]
+
+
+def test_a_wake_is_told_in_the_log_at_the_usual_level(monkeypatch):
+    r, clock = _runner(monkeypatch)
+    r._ton.moments = {"Ef_c1": 10_100.0}
+    r._ton.after = lambda ton: setattr(ton, "moments", {})
+    r._elections_turn(600)
+    assert [t for lvl, t in r._local.logs if lvl == "info" and "lst_duty_wake" in t] == ["lst_duty_wake: start ControllersUpdateValidatorSet for Ef_c1 (due since 10100)"]
+
+
 def test_the_real_note_feeds_the_real_turn(ton: MyTonCore, monkeypatch):
     sent = _pass(ton, monkeypatch, _data(validator_set_changes_count=2, validator_set_change_time=SET))
     r, clock = _runner(monkeypatch)
@@ -475,9 +631,9 @@ def test_the_loop_never_spins(monkeypatch):
 
 # ---- how the service starts the loop ----
 
-def _start(monkeypatch, db_on, ls=True):
+def _start(monkeypatch, db_on, ls=True, db=None):
     r, clock = _runner(monkeypatch, on=db_on, ls=ls)
-    r._local.db = {}
+    r._local.db = dict(db or {})
     import inspect, re
     for n in set(re.findall(r"self\.(_[a-z_0-9]+)[,)]", inspect.getsource(br.BackgroundRunner.run))) - {"_elections_loop"}:
         fn = (lambda: None); fn.__name__ = n; setattr(r, n, fn)

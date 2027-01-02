@@ -876,6 +876,7 @@ class MyTonCore:
 			if seqno != old_seqno:
 				self.local.add_log("WaitTransaction success", "info")
 				return
+		self.__dict__["lst_wallet_waited"] = time.monotonic()   # fork (lst_duty_wake): a message of this wallet may still be on its way
 		raise Exception("WaitTransaction error: time out")
 
 	def get_returned_stake(self, full_elector_addr: str, input_addr: str) -> float:
