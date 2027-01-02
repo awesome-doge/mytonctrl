@@ -3439,15 +3439,16 @@ class MyTonCore:
 		pass saw; no reads. A staked controller that has seen fewer than two set changes is due just after the current
 		set ends (or at once, if it has not yet been told of the set that began); one that has seen two, 150 s after its
 		stake unfreezes; one at rest that still holds a loan of an earlier set is due at once, and one that holds a loan
-		of this set just after the set ends. A controller the last pass could not read is due at once (moment 0).
+		of this set just after the set ends. A controller the last pass could not read, or that no pass has looked at
+		since mytoncore started, is due at once (moment 0).
 		Anything else gives no moment: the loop then waits its usual time."""
 		moments = {}
 		using = set(self.local.db.get("using_controllers", list()) + self.local.db.get("user_controllers", list()) + self.local.db.get("old_controllers", list()))
-		for addr, c in list(self.__dict__.get("lst_duty_seen", {}).items()):
+		seen = self.__dict__.get("lst_duty_seen", {})
+		for addr in using:
 			try:
-				if addr not in using:
-					continue
-				if c.get("unread") is True:
+				c = seen.get(addr)
+				if c is None or c.get("unread") is True:   # no pass has looked at it since the start, or the last one could not
 					moments[addr] = 0
 					continue
 				ints = [c[k] for k in ("state", "count", "change_time", "held_for", "borrowed", "borrowing_time", "set_start", "set_end")]

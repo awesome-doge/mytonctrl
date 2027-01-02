@@ -45,8 +45,9 @@ def duty_interval(setting, default, log=None):
     return took
 
 
-LST_DUTY_RETRY = 20        # seconds between two looks while a duty that is due has not been done
-LST_DUTY_RETRIES = 8       # looks per wait; after them the loop waits out its usual time
+LST_DUTY_GAPS = (20, 20, 20, 40, 60, 90, 120, 150)   # seconds before each further look at a duty that is due and not done: close at first, and 520 s in all
+LST_DUTY_RETRY = LST_DUTY_GAPS[0]
+LST_DUTY_RETRIES = len(LST_DUTY_GAPS)   # looks per controller and due moment; after them only the full runs try
 LST_DUTY_MIN_GAP = 5       # never two passes closer than this
 LST_DUTY_PASSES = 12       # duty passes in one wait, whatever the moments say
 
@@ -54,7 +55,7 @@ LST_DUTY_PASSES = 12       # duty passes in one wait, whatever the moments say
 def duty_wake(now, deadline, moments, retries_left):
     """When to wake next while waiting for `deadline` (the next full run of run_elections), and why.
     Returns (time, "full") or (time, "duty"). A duty wake is at the first moment still ahead, or LST_DUTY_RETRY s from
-    now while a moment is already past and looks remain — whichever is sooner; never before now + LST_DUTY_MIN_GAP;
+    now (later for the later looks: LST_DUTY_GAPS) while a moment is already past and looks remain — whichever is sooner; never before now + LST_DUTY_MIN_GAP;
     at or after the deadline it is the full run instead. Pure: no clock, no reads. Anything not understood means the
     full run at the deadline."""
     try:
@@ -63,7 +64,7 @@ def duty_wake(now, deadline, moments, retries_left):
         ms = [m for m in moments if _is_time(m)]
         candidates = [m for m in ms if m > now]
         if retries_left > 0 and any(m <= now for m in ms):
-            candidates.append(now + LST_DUTY_RETRY)
+            candidates.append(now + LST_DUTY_GAPS[max(0, LST_DUTY_RETRIES - int(retries_left))] if retries_left <= LST_DUTY_RETRIES else now + LST_DUTY_RETRY)
         if not candidates:
             return (deadline, "full")
         at = max(min(candidates), now + LST_DUTY_MIN_GAP)
@@ -119,7 +120,7 @@ class BackgroundRunner:
                                 self._duty_looks[addr] = [m, LST_DUTY_RETRIES]
                             if self._duty_looks[addr][1] > 0:
                                 due.append(addr)
-                    at, why = duty_wake(now, deadline, list(moments.values()), 1 if due else 0)
+                    at, why = duty_wake(now, deadline, list(moments.values()), max([self._duty_looks[a][1] for a in due], default=0))
             except Exception as e:
                 at, why, due = deadline, "full", []
                 self._local.add_log(f"lst_duty_wake: {e}; waiting for the next full run", "error")

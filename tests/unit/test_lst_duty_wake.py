@@ -6,7 +6,7 @@ import types
 import pytest
 
 import mytoncore.background_runner as br
-from mytoncore.background_runner import duty_wake, LST_DUTY_RETRY, LST_DUTY_RETRIES, LST_DUTY_MIN_GAP, LST_DUTY_PASSES
+from mytoncore.background_runner import duty_wake, LST_DUTY_GAPS, LST_DUTY_RETRY, LST_DUTY_RETRIES, LST_DUTY_MIN_GAP, LST_DUTY_PASSES
 from mytoncore.mytoncore import MyTonCore
 
 SET = 1_798_900_000
@@ -32,14 +32,16 @@ def test_a_moment_at_or_after_the_deadline_is_left_to_the_full_run():
 
 
 def test_a_moment_already_past_is_looked_at_again_after_the_retry_gap_while_looks_remain():
-    assert duty_wake(1000, 1600, [900], 3) == (1000 + LST_DUTY_RETRY, "duty")
+    assert duty_wake(1000, 1600, [900], 8) == (1020, "duty") and duty_wake(1000, 1600, [900], 6) == (1020, "duty")
+    assert duty_wake(1000, 1600, [900], 5) == (1040, "duty") and duty_wake(1000, 1600, [900], 1) == (1150, "duty")
+    assert sum(LST_DUTY_GAPS) == 520 and LST_DUTY_RETRIES == 8   # the looks reach most of a 600 s wait
     assert duty_wake(1000, 1600, [900], 0) == (1600, "full")
-    assert duty_wake(1000, 1600, [1000], 1) == (1000 + LST_DUTY_RETRY, "duty")   # due this very second counts as past
+    assert duty_wake(1000, 1600, [1000], 8) == (1000 + LST_DUTY_RETRY, "duty")   # due this very second counts as past
 
 
 def test_past_and_ahead_the_sooner_wins():
-    assert duty_wake(1000, 1600, [900, 1010], 3) == (1010, "duty")
-    assert duty_wake(1000, 1600, [900, 1300], 3) == (1000 + LST_DUTY_RETRY, "duty")
+    assert duty_wake(1000, 1600, [900, 1010], 8) == (1010, "duty")
+    assert duty_wake(1000, 1600, [900, 1300], 8) == (1000 + LST_DUTY_RETRY, "duty")
     assert duty_wake(1000, 1600, [900, 1300], 0) == (1300, "duty")   # no looks left for the past one; the one ahead still wakes
 
 
@@ -83,14 +85,17 @@ def _seen(**over):
     return d
 
 
-def _moments(ton, seen, using=(C1, C2)):
-    ton.local.db["using_controllers"] = list(using)
+def _moments(ton, seen, using=None):
+    ton.local.db["using_controllers"] = list(seen if using is None else using)
     ton.__dict__["lst_duty_seen"] = seen
     return sorted(ton.lst_duty_moments().values())
 
 
-def test_no_pass_yet_means_no_moments(ton: MyTonCore):
+def test_before_any_pass_every_listed_controller_is_due_at_once(ton: MyTonCore):
     ton.__dict__.pop("lst_duty_seen", None)
+    ton.local.db["using_controllers"] = [C1]; ton.local.db["old_controllers"] = [C2]
+    assert ton.lst_duty_moments() == {C1: 0, C2: 0}
+    ton.local.db["using_controllers"] = []; ton.local.db["old_controllers"] = []
     assert ton.lst_duty_moments() == {}
 
 
@@ -115,9 +120,9 @@ def test_a_controller_that_is_not_staked_has_no_moment(ton: MyTonCore):
 
 
 def test_a_controller_no_longer_in_the_lists_has_no_moment(ton: MyTonCore):
-    assert _moments(ton, {"Ef_gone": _seen()}) == []
+    assert _moments(ton, {"Ef_gone": _seen()}, using=()) == []
     ton.local.db["old_controllers"] = ["Ef_gone"]
-    assert _moments(ton, {"Ef_gone": _seen()}) == [END + ton.LST_DUTY_AFTER_SET]
+    assert _moments(ton, {"Ef_gone": _seen()}, using=()) == [END + ton.LST_DUTY_AFTER_SET]
     ton.local.db["old_controllers"] = []
 
 
@@ -149,7 +154,7 @@ def _pass(ton, monkeypatch, data, returned=0.0):
     monkeypatch.setattr(ton, "ControllerUpdateValidatorSetProcess", lambda a, w: sent.append("update"))
     monkeypatch.setattr(ton, "ControllerRecoverStake", lambda a: sent.append("recover"))
     monkeypatch.setattr(ton, "ReturnUnusedLoan", lambda a: sent.append("unused"))
-    ton.local.db["using_controllers"] = [C1, C2]
+    ton.local.db["using_controllers"] = [C1]
     ton.__dict__.pop("lst_duty_seen", None)
     return sent
 
@@ -311,7 +316,7 @@ def test_a_duty_that_stays_due_is_looked_at_every_20_s_and_no_more_than_eight_ti
     r._ton.moments = [9_990.0]   # already due and never done
     r._elections_turn(600)
     duty = [t for k, t in r._ton.calls if k == "duty"]
-    assert duty == [10_000.0 + LST_DUTY_RETRY * i for i in range(1, LST_DUTY_RETRIES + 1)]
+    assert duty == [10_000.0 + sum(LST_DUTY_GAPS[:i]) for i in range(1, LST_DUTY_RETRIES + 1)] and duty[-1] == 10_520.0
     assert clock.now == 10_600.0
     r._elections_turn(600)   # the next turn: the same duty, no looks left — only the full run tries
     assert [t for k, t in r._ton.calls if k == "duty"] == duty
@@ -335,7 +340,7 @@ def test_one_controller_stuck_does_not_take_the_looks_of_the_other(monkeypatch):
     r._ton.moments = lambda now: {"A": 9_000.0, "B": 10_700.0}   # B falls due in this wait and is not done at first
     r._elections_turn(600)
     duty = [t for k, t in r._ton.calls if k == "duty"]
-    assert duty[:3] == [10_700.0, 10_720.0, 10_740.0] and len(duty) == 1 + LST_DUTY_RETRIES
+    assert duty == [10_700.0, 10_720.0, 10_740.0, 10_760.0, 10_800.0, 10_860.0, 10_950.0, 11_070.0]   # B's own looks, to the end of the wait
 
 
 def test_no_wait_holds_more_than_twelve_passes_whatever_the_moments_say(monkeypatch):
