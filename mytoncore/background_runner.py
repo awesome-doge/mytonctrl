@@ -48,6 +48,7 @@ def duty_interval(setting, default, log=None):
 LST_DUTY_RETRY = 20        # seconds between two looks while a duty that is due has not been done
 LST_DUTY_RETRIES = 8       # looks per wait; after them the loop waits out its usual time
 LST_DUTY_MIN_GAP = 5       # never two passes closer than this
+LST_DUTY_PASSES = 12       # duty passes in one wait, whatever the moments say
 
 
 def duty_wake(now, deadline, moments, retries_left):
@@ -87,45 +88,61 @@ class BackgroundRunner:
         self._prometheus_module = PrometheusModule(self._ton, local)
 
         self._slash_time: int | None = None
-        self._duty_past = [None, LST_DUTY_RETRIES]   # the earliest duty moment already past, and the looks left for it
+        self._duty_looks = {}   # controller -> [its due moment already past, looks left for it]
 
     def _elections_turn(self, t):
         """fork (LSP v2, lst_duty_wake): one full run of run_elections, then the wait of `t` seconds that start_cycle
         would sleep through, woken only at the moments a controller's duty becomes possible. A wake does the controllers'
-        duties (update the validator set, recover the stake) and nothing else: no election entry, no loan, no touch.
-        Same thread as run_elections, so the validator wallet never has two senders. With the setting off, or liquid
-        staking off, or nothing due: run, then sleep t — what start_cycle does.
-        A duty that stays undone is looked at LST_DUTY_RETRIES times in all, not per turn: after that only the full runs try."""
+        duties (update the validator set, recover the stake, return an unused loan) and nothing else: no election entry,
+        no loan, no touch. Same thread as run_elections, so the validator wallet never has two senders. With the setting
+        off, or liquid staking off, or nothing due: run, then sleep t — what start_cycle does.
+        A duty that stays undone is looked at LST_DUTY_RETRIES times per controller and due moment, not per turn; and a
+        wait never holds more than LST_DUTY_PASSES passes. After that only the full runs try."""
         self._local.try_function(self._validator_module.run_elections, log_traceback=True)
-        deadline = time.time() + t
+        end = time.monotonic() + t   # the wait is measured as sleep measures it; the moments are wall-clock times
+        passes = 0
         while self._local.working:
-            now = time.time()
-            if now >= deadline:
+            left = end - time.monotonic()
+            if left <= 0:
                 return
-            at, why = (deadline, "full")
+            now = time.time()
+            deadline = now + left
+            at, why, due = deadline, "full", []
             try:
-                if self._ton.lst_setting_on("lst_duty_wake") and self._ton.using_liquid_staking():
-                    moments = self._ton.lst_duty_moments()
-                    past = min([m for m in moments if m <= now], default=None)
-                    if past != self._duty_past[0]:
-                        self._duty_past = [past, LST_DUTY_RETRIES]
-                    at, why = duty_wake(now, deadline, moments, self._duty_past[1])
-                    if why == "duty" and past is not None:
-                        self._duty_past[1] -= 1   # the pass at this wake also looks at the one already due
+                if passes < LST_DUTY_PASSES and self._ton.lst_setting_on("lst_duty_wake") and self._ton.using_liquid_staking():
+                    moments = {a: m for a, m in self._ton.lst_duty_moments().items() if _is_time(m)}
+                    for addr in [a for a in self._duty_looks if a not in moments]:
+                        del self._duty_looks[addr]
+                    for addr, m in moments.items():
+                        if m <= now:
+                            if addr not in self._duty_looks or self._duty_looks[addr][0] != m:
+                                self._duty_looks[addr] = [m, LST_DUTY_RETRIES]
+                            if self._duty_looks[addr][1] > 0:
+                                due.append(addr)
+                    at, why = duty_wake(now, deadline, list(moments.values()), 1 if due else 0)
             except Exception as e:
-                at, why = (deadline, "full")
+                at, why, due = deadline, "full", []
                 self._local.add_log(f"lst_duty_wake: {e}; waiting for the next full run", "error")
             time.sleep(max(0, min(at, deadline) - now))
             if why == "full":
                 return
+            passes += 1
+            for addr in due:   # the pass at this wake looks at every controller, so at each one already due
+                self._duty_looks[addr][1] -= 1
             self._local.add_log("lst_duty_wake: a controller duty is due; start ControllersUpdateValidatorSet", "debug")
             self._local.try_function(self._ton.ControllersUpdateValidatorSet, log_traceback=True)
 
     def _elections_loop(self, t):
         while self._local.working:
-            started = time.time()
-            self._elections_turn(t)
-            if time.time() - started < 1:   # whatever went wrong, never a tight loop
+            started = time.monotonic()
+            try:
+                self._elections_turn(t)
+            except Exception as e:   # start_cycle runs everything inside try_function; nothing may end this thread either
+                try:
+                    self._local.add_log(f"run_elections loop: {e}", "error")
+                except Exception:
+                    pass
+            if time.monotonic() - started < 1:   # whatever went wrong, never a tight loop
                 time.sleep(t)
 
     def _offers(self):

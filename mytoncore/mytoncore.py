@@ -3368,6 +3368,7 @@ class MyTonCore:
 			try:
 				self.ControllerUpdateValidatorSet(controller)
 			except Exception as e:
+				self.lst_duty_unread(controller)
 				self.local.add_log(f"Error updating validator set for controller {controller}: {e}", "error")
 				continue
 
@@ -3380,6 +3381,7 @@ class MyTonCore:
 			controllerData = self.GetControllerData(controllerAddr)
 		except Exception as e:
 			self.local.add_log(f"ControllerUpdateValidatorSet: failed to read {controllerAddr}: {e}", "error")
+			self.lst_duty_unread(controllerAddr)
 			return
 
 		timeNow = int(time.time())
@@ -3409,7 +3411,7 @@ class MyTonCore:
 		self.lst_duty_note(controllerAddr, controllerData, config34)
 
 	LST_DUTY_AFTER_SET = 10      # seconds after the set's end before the update is tried: the new set is in config 34 a few seconds after it
-	LST_DUTY_AFTER_UNFREEZE = 68   # the contract refuses a recovery in the first 60 s by block time, which runs a few seconds behind this clock
+	LST_DUTY_AFTER_UNFREEZE = 150   # the contract refuses a recovery in the first 60 s by block time; the elector may also be a little behind. 450 s are left
 
 	def lst_duty_note(self, controllerAddr, controllerData, config34):
 		"""fork (LSP v2, lst_duty_wake): what this pass saw of one controller, kept in memory only, for lst_duty_moments.
@@ -3419,32 +3421,47 @@ class MyTonCore:
 			seen[controllerAddr] = {
 				"state": controllerData["state"], "count": controllerData["validator_set_changes_count"],
 				"change_time": controllerData["validator_set_change_time"], "held_for": controllerData["stake_held_for"],
+				"borrowed": controllerData["borrowed_amount"], "borrowing_time": controllerData["borrowing_time"],
 				"set_start": config34.start_work_time, "set_end": config34.end_work_time,
 			}
 		except Exception:
-			self.__dict__.get("lst_duty_seen", {}).pop(controllerAddr, None)
+			self.lst_duty_unread(controllerAddr)
+
+	def lst_duty_unread(self, controllerAddr):
+		"""This pass could not finish its look at the controller: what it needs is not known, so it is looked at again soon."""
+		try:
+			self.__dict__.setdefault("lst_duty_seen", {})[controllerAddr] = {"unread": True}
+		except Exception:
+			pass
 
 	def lst_duty_moments(self):
-		"""Moments (unix seconds) at which a controller's duty becomes possible, from what the last pass saw; no reads.
-		A staked controller that has seen fewer than two set changes is due just after the current set ends (or now, if
-		it has not yet been told of the set that began); one that has seen two is due 68 s after its stake unfreezes.
-		Anything that cannot be understood gives no moment: the loop then waits its usual time."""
-		moments = []
+		"""{controller: moment} — the unix second at which that controller's duty becomes possible, from what the last
+		pass saw; no reads. A staked controller that has seen fewer than two set changes is due just after the current
+		set ends (or at once, if it has not yet been told of the set that began); one that has seen two, 150 s after its
+		stake unfreezes; one at rest that still holds a loan of an earlier set is due at once, and one that holds a loan
+		of this set just after the set ends. A controller the last pass could not read is due at once (moment 0).
+		Anything else gives no moment: the loop then waits its usual time."""
+		moments = {}
 		using = set(self.local.db.get("using_controllers", list()) + self.local.db.get("user_controllers", list()) + self.local.db.get("old_controllers", list()))
 		for addr, c in list(self.__dict__.get("lst_duty_seen", {}).items()):
 			try:
-				if addr not in using or c["state"] != 3:
+				if addr not in using:
 					continue
-				ints = [c[k] for k in ("count", "change_time", "held_for", "set_start", "set_end")]
+				if c.get("unread") is True:
+					moments[addr] = 0
+					continue
+				ints = [c[k] for k in ("state", "count", "change_time", "held_for", "borrowed", "borrowing_time", "set_start", "set_end")]
 				if any(isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in ints):
 					continue
-				if c["count"] < 2:
-					moments.append(c["set_start"] if c["change_time"] < c["set_start"] else c["set_end"] + self.LST_DUTY_AFTER_SET)
-				elif 0 < c["held_for"] <= 2 ** 20:
-					moments.append(c["change_time"] + c["held_for"] + self.LST_DUTY_AFTER_UNFREEZE)
+				if c["state"] == 3 and c["count"] < 2:
+					moments[addr] = c["set_start"] if c["change_time"] < c["set_start"] else c["set_end"] + self.LST_DUTY_AFTER_SET
+				elif c["state"] == 3 and 0 < c["held_for"] <= 2 ** 20:
+					moments[addr] = c["change_time"] + c["held_for"] + self.LST_DUTY_AFTER_UNFREEZE
+				elif c["state"] == 0 and c["borrowed"] > 0:
+					moments[addr] = c["set_start"] if c["borrowing_time"] < c["set_start"] else c["set_end"] + self.LST_DUTY_AFTER_SET
 			except Exception:
 				continue
-		return sorted(moments)
+		return moments
 
 	def ControllerUpdateValidatorSetProcess(self, controllerAddr, wallet):
 		self.local.add_log("start ControllerUpdateValidatorSetProcess function", "debug")

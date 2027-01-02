@@ -6,7 +6,7 @@ import types
 import pytest
 
 import mytoncore.background_runner as br
-from mytoncore.background_runner import duty_wake, LST_DUTY_RETRY, LST_DUTY_RETRIES, LST_DUTY_MIN_GAP
+from mytoncore.background_runner import duty_wake, LST_DUTY_RETRY, LST_DUTY_RETRIES, LST_DUTY_MIN_GAP, LST_DUTY_PASSES
 from mytoncore.mytoncore import MyTonCore
 
 SET = 1_798_900_000
@@ -78,7 +78,7 @@ def test_the_wake_is_always_inside_the_wait():
 # ---- the moments, from what the pass saw ----
 
 def _seen(**over):
-    d = {"state": 3, "count": 1, "change_time": SET + 40, "held_for": HELD, "set_start": SET, "set_end": END}
+    d = {"state": 3, "count": 1, "change_time": SET + 40, "held_for": HELD, "borrowed": 1, "borrowing_time": SET - 100, "set_start": SET, "set_end": END}
     d.update(over)
     return d
 
@@ -86,12 +86,12 @@ def _seen(**over):
 def _moments(ton, seen, using=(C1, C2)):
     ton.local.db["using_controllers"] = list(using)
     ton.__dict__["lst_duty_seen"] = seen
-    return ton.lst_duty_moments()
+    return sorted(ton.lst_duty_moments().values())
 
 
 def test_no_pass_yet_means_no_moments(ton: MyTonCore):
     ton.__dict__.pop("lst_duty_seen", None)
-    assert ton.lst_duty_moments() == []
+    assert ton.lst_duty_moments() == {}
 
 
 def test_a_staked_controller_told_of_this_set_is_due_just_after_the_set_ends(ton: MyTonCore):
@@ -103,14 +103,15 @@ def test_a_staked_controller_not_yet_told_of_the_set_that_began_is_due_now(ton: 
     assert _moments(ton, {C1: _seen(count=1, change_time=SET - 65000)}) == [SET]
 
 
-def test_after_the_second_change_the_moment_is_68_s_after_the_unfreeze(ton: MyTonCore):
-    assert ton.LST_DUTY_AFTER_UNFREEZE == 68   # the contract refuses the first 60 s by block time
-    assert _moments(ton, {C1: _seen(count=2, change_time=SET + 300)}) == [SET + 300 + HELD + 68]
+def test_after_the_second_change_the_moment_is_150_s_after_the_unfreeze(ton: MyTonCore):
+    assert 120 <= ton.LST_DUTY_AFTER_UNFREEZE <= 180   # well past the 60 s the contract refuses, well inside the 600 s
+    assert _moments(ton, {C1: _seen(count=2, change_time=SET + 300)}) == [SET + 300 + HELD + 150]
 
 
 def test_a_controller_that_is_not_staked_has_no_moment(ton: MyTonCore):
-    for state in (0, 1, 2, 4):
+    for state in (1, 2, 4):
         assert _moments(ton, {C1: _seen(state=state)}) == []
+    assert _moments(ton, {C1: _seen(state=0, borrowed=0)}) == []
 
 
 def test_a_controller_no_longer_in_the_lists_has_no_moment(ton: MyTonCore):
@@ -121,7 +122,7 @@ def test_a_controller_no_longer_in_the_lists_has_no_moment(ton: MyTonCore):
 
 
 def test_two_controllers_give_two_moments_in_order(ton: MyTonCore):
-    assert _moments(ton, {C1: _seen(count=2, change_time=SET + 300), C2: _seen(count=1)}) == sorted([SET + 300 + HELD + 68, END + 10])
+    assert _moments(ton, {C1: _seen(count=2, change_time=SET + 300), C2: _seen(count=1)}) == sorted([SET + 300 + HELD + 150, END + 10])
 
 
 @pytest.mark.parametrize("bad", [{"count": None}, {"count": True}, {"change_time": "x"}, {"held_for": -1}, {"set_end": 1.5}, {"count": 2, "held_for": 0}, {"count": 2, "held_for": 2 ** 21}])
@@ -164,8 +165,8 @@ def test_the_pass_notes_what_it_saw_after_its_own_actions(ton: MyTonCore, monkey
     sent = _pass(ton, monkeypatch, lambda: seq.pop(0) if len(seq) > 1 else seq[0])
     ton.ControllerUpdateValidatorSet(C1)
     assert sent == ["update"]
-    assert ton.lst_duty_seen[C1] == {"state": 3, "count": 2, "change_time": SET + 12, "held_for": HELD, "set_start": SET, "set_end": END}
-    assert ton.lst_duty_moments() == [SET + 12 + HELD + 68]
+    assert ton.lst_duty_seen[C1] == {"state": 3, "count": 2, "change_time": SET + 12, "held_for": HELD, "borrowed": 1, "borrowing_time": SET - 100, "set_start": SET, "set_end": END}
+    assert ton.lst_duty_moments() == {C1: SET + 12 + HELD + 150}
 
 
 def test_the_pass_sends_exactly_what_it_sent_before_the_note_existed(ton: MyTonCore, monkeypatch):
@@ -180,22 +181,44 @@ def test_the_pass_sends_exactly_what_it_sent_before_the_note_existed(ton: MyTonC
     assert sent == []
 
 
-def test_a_controller_that_cannot_be_read_keeps_its_last_note(ton: MyTonCore, monkeypatch):
+def test_a_controller_that_cannot_be_read_is_due_at_once(ton: MyTonCore, monkeypatch):
     _pass(ton, monkeypatch, _data())
     ton.ControllerUpdateValidatorSet(C1)
-    before = dict(ton.lst_duty_seen[C1])
+    assert ton.lst_duty_moments() == {C1: END + 10}
     def boom(a): raise Exception("getter failed")
     monkeypatch.setattr(ton, "GetControllerData", boom)
     ton.ControllerUpdateValidatorSet(C1)
-    assert ton.lst_duty_seen[C1] == before
+    assert ton.lst_duty_seen[C1] == {"unread": True} and ton.lst_duty_moments() == {C1: 0}
 
 
-def test_a_note_that_cannot_be_written_never_breaks_the_pass(ton: MyTonCore, monkeypatch):
+def test_a_pass_that_raises_on_a_send_marks_the_controller_unread(ton: MyTonCore, monkeypatch):
+    _pass(ton, monkeypatch, _data(validator_set_changes_count=1, validator_set_change_time=SET - 65000))
+    def boom(a, w): raise Exception("WaitTransaction error: time out")
+    monkeypatch.setattr(ton, "ControllerUpdateValidatorSetProcess", boom)
+    ton.local.db["using_controllers"] = [C1]
+    ton.ControllersUpdateValidatorSet()
+    assert ton.lst_duty_moments() == {C1: 0}
+
+
+def test_a_note_that_cannot_be_written_replaces_the_old_one_and_never_breaks_the_pass(ton: MyTonCore, monkeypatch):
     _pass(ton, monkeypatch, _data())
+    ton.ControllerUpdateValidatorSet(C1)
+    assert ton.lst_duty_seen[C1]["state"] == 3
     ton.lst_duty_note(C1, None, None)
+    assert ton.lst_duty_seen[C1] == {"unread": True}
     ton.lst_duty_note(C1, {"state": 3}, types.SimpleNamespace())
-    assert C1 not in ton.__dict__.get("lst_duty_seen", {})
-    assert ton.lst_duty_moments() == []
+    assert ton.lst_duty_moments() == {C1: 0}
+
+
+def test_the_value_the_contract_writes_at_staking_is_not_due_before_the_set_ends(ton: MyTonCore):
+    assert _moments(ton, {C1: _seen(count=0, change_time=SET)}) == [END + 10]       # change_time == utime_since: told of this set
+    assert _moments(ton, {C1: _seen(count=0, change_time=SET - 1)}) == [SET]
+
+
+def test_a_resting_controller_with_a_loan_of_an_earlier_set_is_due_at_once(ton: MyTonCore):
+    assert _moments(ton, {C1: _seen(state=0, borrowed=5, borrowing_time=SET - 1)}) == [SET]
+    assert _moments(ton, {C1: _seen(state=0, borrowed=5, borrowing_time=SET)}) == [END + 10]
+    assert _moments(ton, {C1: _seen(state=0, borrowed=5, borrowing_time=SET + 900)}) == [END + 10]
 
 
 def test_the_note_is_in_memory_only(ton: MyTonCore, monkeypatch):
@@ -210,6 +233,7 @@ def test_the_note_is_in_memory_only(ton: MyTonCore, monkeypatch):
 class _Clock:
     def __init__(self, now=10_000.0): self.now = now; self.sleeps = []
     def time(self): return self.now
+    def monotonic(self): return self.now - 9_000.0
     def sleep(self, s): self.sleeps.append(s); self.now += s
 
 
@@ -227,7 +251,9 @@ class _Ton:
     def __init__(self, clock, on=True, ls=True): self.clock = clock; self.on = on; self.ls = ls; self.moments = []; self.calls = []; self.after = None
     def lst_setting_on(self, name): assert name == "lst_duty_wake"; return self.on
     def using_liquid_staking(self): return self.ls
-    def lst_duty_moments(self): return self.moments(self.clock.now) if callable(self.moments) else list(self.moments)
+    def lst_duty_moments(self):
+        ms = self.moments(self.clock.now) if callable(self.moments) else self.moments
+        return dict(ms) if isinstance(ms, dict) else {f"c{i}": m for i, m in enumerate(ms)}
     def ControllersUpdateValidatorSet(self):
         self.calls.append(("duty", self.clock.now))
         if self.after: self.after(self)
@@ -238,7 +264,7 @@ def _runner(monkeypatch, on=True, ls=True, run_takes=0.0):
     clock = _Clock()
     monkeypatch.setattr(br, "time", clock)
     r = br.BackgroundRunner.__new__(br.BackgroundRunner)
-    r._local = _Local(); r._ton = _Ton(clock, on, ls); r._duty_past = [None, LST_DUTY_RETRIES]
+    r._local = _Local(); r._ton = _Ton(clock, on, ls); r._duty_looks = {}
     class VM:
         def run_elections(self_inner): r._ton.calls.append(("full", clock.now)); clock.now += run_takes
     r._validator_module = VM()
@@ -296,9 +322,81 @@ def test_a_new_duty_gets_its_own_looks(monkeypatch):
     r, clock = _runner(monkeypatch)
     r._ton.moments = [9_990.0]
     r._elections_turn(600)
-    r._ton.moments = [10_590.0]   # a different one is now past
+    r._ton.moments = [10_590.0]   # the same controller, a different moment now past
     r._elections_turn(600)
     assert len([1 for k, _ in r._ton.calls if k == "duty"]) == 2 * LST_DUTY_RETRIES
+
+
+def test_one_controller_stuck_does_not_take_the_looks_of_the_other(monkeypatch):
+    r, clock = _runner(monkeypatch)
+    r._ton.moments = {"A": 9_000.0}
+    r._elections_turn(600)   # A uses its eight looks
+    r._ton.calls.clear()
+    r._ton.moments = lambda now: {"A": 9_000.0, "B": 10_700.0}   # B falls due in this wait and is not done at first
+    r._elections_turn(600)
+    duty = [t for k, t in r._ton.calls if k == "duty"]
+    assert duty[:3] == [10_700.0, 10_720.0, 10_740.0] and len(duty) == 1 + LST_DUTY_RETRIES
+
+
+def test_no_wait_holds_more_than_twelve_passes_whatever_the_moments_say(monkeypatch):
+    r, clock = _runner(monkeypatch)
+    r._ton.moments = lambda now: {"A": now - 1}   # a moment that shifts at every look, so its looks never run out
+    r._elections_turn(600)
+    assert len([1 for k, _ in r._ton.calls if k == "duty"]) == LST_DUTY_PASSES == 12
+    r._ton.moments = lambda now: {"A": now + 6}   # always just ahead
+    r._ton.calls.clear()
+    r._elections_turn(600)
+    assert len([1 for k, _ in r._ton.calls if k == "duty"]) == 12 and clock.now == 11_200.0
+
+
+def test_a_controller_the_pass_could_not_read_is_looked_at_again_in_20_s(monkeypatch):
+    r, clock = _runner(monkeypatch)
+    r._ton.moments = {"A": 0}
+    def after(ton): ton.moments = {}
+    r._ton.after = after
+    r._elections_turn(600)
+    assert [t for k, t in r._ton.calls if k == "duty"] == [10_020.0]
+
+
+def test_a_clock_set_back_during_the_wait_does_not_delay_the_next_full_run(monkeypatch):
+    r, clock = _runner(monkeypatch)
+    r._ton.moments = [10_100.0]
+    real_sleep = clock.sleep; mono = [1_000.0]
+    clock.monotonic = lambda: mono[0]
+    def sleep(s): mono[0] += s; real_sleep(s)
+    clock.sleep = sleep
+    def after(ton): ton.moments = []; clock.now -= 3600   # the wall clock is stepped back an hour
+    r._ton.after = after
+    r._elections_turn(600)
+    assert mono[0] == 1_600.0   # 600 s of sleep in all, as start_cycle would
+
+
+def test_the_real_note_feeds_the_real_turn(ton: MyTonCore, monkeypatch):
+    sent = _pass(ton, monkeypatch, _data(validator_set_changes_count=2, validator_set_change_time=SET))
+    r, clock = _runner(monkeypatch)
+    clock.now = SET + HELD + 100.0
+    monkeypatch.setattr(ton, "using_liquid_staking", lambda: True); ton.local.db["lst_duty_wake"] = True; ton.local.db["using_controllers"] = [C1]
+    passes = []
+    real = ton.ControllersUpdateValidatorSet
+    monkeypatch.setattr(ton, "ControllersUpdateValidatorSet", lambda: (passes.append(clock.now), real())[1])
+    r._ton = ton
+    class VM:
+        def run_elections(self): ton.ControllersUpdateValidatorSet()
+    r._validator_module = VM()
+    r._elections_turn(600)
+    assert passes[:2] == [SET + HELD + 100.0, SET + HELD + 150.0]   # the full run, then the wake 150 s after the unfreeze
+
+
+def test_nothing_ends_the_elections_thread(monkeypatch):
+    r, clock = _runner(monkeypatch)
+    n = []
+    def turn(t):
+        n.append(1)
+        if len(n) == 3: r._local.working = False
+        raise RuntimeError("anything")
+    r._elections_turn = turn
+    r._elections_loop(600)
+    assert len(n) == 3 and any("anything" in t for _, t in r._local.logs)
 
 
 def test_a_duty_done_at_the_second_look_stops_the_looks(monkeypatch):
@@ -313,7 +411,7 @@ def test_a_duty_done_at_the_second_look_stops_the_looks(monkeypatch):
 
 def test_the_next_duty_of_the_same_wait_is_met_too(monkeypatch):
     r, clock = _runner(monkeypatch)
-    r._ton.moments = lambda now: [m for m in (10_100.0, 10_400.0) if m > now]
+    r._ton.moments = lambda now: {"A": 10_100.0 if now < 10_100.0 else 10_400.0} if now < 10_400.0 else {}
     r._elections_turn(600)
     assert [t for k, t in r._ton.calls if k == "duty"] == [10_100.0, 10_400.0] and clock.now == 10_600.0
 
@@ -375,11 +473,21 @@ def test_the_loop_never_spins(monkeypatch):
 def _start(monkeypatch, db_on, ls=True):
     r, clock = _runner(monkeypatch, on=db_on, ls=ls)
     r._local.db = {}
-    for n in ("_telemetry", "_overlay_telemetry", "_backup_mytoncore_logs", "_check_mytoncore_db", "_offers", "_save_past_events", "_complaints", "_slashing", "_scan_lite_servers", "_check_initial_sync", "_gc_import"):
+    import inspect, re
+    for n in set(re.findall(r"self\.(_[a-z_0-9]+)[,)]", inspect.getsource(br.BackgroundRunner.run))) - {"_elections_loop"}:
         fn = (lambda: None); fn.__name__ = n; setattr(r, n, fn)
-    r._stats_collector = type("S", (), {"save_statistics": lambda self: None})()
-    try: r.run()
-    except Exception: pass
+    class Any_:
+        def __getattr__(self, n):
+            fn = (lambda *a, **k: None); fn.__name__ = n; return fn
+    r._stats_collector = Any_(); r._custom_overlay_module = Any_(); r._alert_bot_module = Any_(); r._prometheus_module = Any_()
+    vm = Any_(); vm.run_elections = r._validator_module.run_elections; r._validator_module = vm
+    r._ton = type('T', (Any_,), {'lst_setting_on': r._ton.lst_setting_on, 'using_liquid_staking': r._ton.using_liquid_staking, 'GetNetworkName': r._ton.GetNetworkName})()
+    r._ton.lst_setting_on = lambda name: db_on; r._ton.using_liquid_staking = lambda: ls; r._ton.GetNetworkName = lambda: 'mainnet'
+    class End(Exception): pass
+    def end(_): raise End()
+    clock.sleep = end   # run() ends in a loop that only sleeps
+    with pytest.raises(End):
+        r.run()   # to its end: every loop the service starts is in the lists
     return r
 
 
@@ -402,7 +510,7 @@ def test_on_there_is_still_one_elections_loop_under_the_same_name(monkeypatch):
 
 def test_on_the_other_loops_start_as_before(monkeypatch):
     on = _start(monkeypatch, True); off = _start(monkeypatch, False)
-    assert [c for c in off._local.cycles if c[0] != "run_elections"] == on._local.cycles
+    assert len(off._local.cycles) >= 8 and [c for c in off._local.cycles if c[0] != "run_elections"] == on._local.cycles
 
 
 def test_the_interval_setting_and_the_wake_work_together(monkeypatch):
