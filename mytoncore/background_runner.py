@@ -20,7 +20,7 @@ from modules.prometheus import PrometheusModule
 from modules.validator import ValidatorModule
 
 
-LST_DUTY_INTERVAL_MIN = 120   # a loop with a loan in it takes about a minute: keep well clear of overlapping the next one's wallet seqno
+LST_DUTY_INTERVAL_MIN = 120   # loops never overlap (the sleep starts when a run ends); the floor only bounds the lite-client reads and how fast the per-loop counts are used up
 LST_DUTY_INTERVAL_MAX = 600
 
 
