@@ -152,8 +152,9 @@ class BackgroundRunner:
                     due, most = self._duty_due(moments, now, mono)
                     at, why = duty_wake(now, deadline, list(moments.values()), most)
                     waited = getattr(self._ton, "lst_wallet_waited", None)
-                    if why == "duty" and _is_time(waited) and 0 <= mono - waited < LST_DUTY_WALLET_QUIET:
-                        at = max(at, now + LST_DUTY_WALLET_QUIET - (mono - waited))
+                    since = mono - waited if isinstance(waited, (int, float)) and _is_time(waited) else None
+                    if why == "duty" and since is not None and 0 <= since < LST_DUTY_WALLET_QUIET:
+                        at = max(at, now + LST_DUTY_WALLET_QUIET - since)
                         if at >= deadline:
                             at, why = deadline, "full"
             except Exception as e:
